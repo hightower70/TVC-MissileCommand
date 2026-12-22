@@ -10,6 +10,12 @@ arcade machine.
 
 ![Title screen](docs/images/title.png)
 
+## Download
+Download [`missile.cas`](https://github.com/hightower70/TVC-MissileCommand/releases/latest/download/missile.cas)
+from the [latest release](https://github.com/hightower70/TVC-MissileCommand/releases/latest).
+It is an autostarting cassette image: load it on the TVC or in an emulator
+with `LOAD` and it starts by itself.
+
 ## Features
 - The arcade's game logic: waves, MIRVs, smart bombs, fliers, bonus cities,
   1 or 2 players, high-score table with initials, attract mode.
