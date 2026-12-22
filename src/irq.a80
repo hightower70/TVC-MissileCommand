@@ -682,6 +682,7 @@ nz_p04:         db 0                             ; timer period (k rows)
 nz_p05:         db 0
 irq_counter:    db 0
 exec_flag:      db 0
+frame_fresh:    db 0                             ; MainLoop waited for this frame
 indic_phase_counter: db 0
 color_cyc_mask: db 0
 color_palette:  db $0e,$0e,$0e,$0e,$0e,$0e,$0e,$0e

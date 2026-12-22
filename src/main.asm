@@ -51,10 +51,14 @@ entry:
 ; Main loop: one game frame per video frame (arcade: one per VBLANK)
 ;-----------------------------------------------------------------------------
 MainLoop:
+        xor     a
+        ld      (frame_fresh), a
         ld      hl, 0                           ; watchdog: ~3 frames of waiting
 .wait:  ld      a, (exec_flag)
         or      a
         jr      nz, .go
+        ld      a, 1                            ; waited: the frame starts now
+        ld      (frame_fresh), a
         dec     hl
         ld      a, h
         or      l
@@ -64,16 +68,18 @@ MainLoop:
 .go:
         xor     a
         ld      (exec_flag), a
+        ld      a, (play_mode_flag)             ; attract scroll before anything
+        or      a                               ; else (see ScrollText)
+        call    z, ScrollText
         call    StateMachine
         call    ScrollAndChkStart
         jr      MainLoop
 
-; ScrollAndChkStart - attract-mode text, start keys, score / 1UP refresh
+; ScrollAndChkStart - start keys, score / 1UP refresh
 ScrollAndChkStart:
         ld      a, (play_mode_flag)
         or      a
         jr      nz, .notfree
-        call    ScrollText
         ld      hl, start_keys
         ld      a, (hl)
         ld      (hl), 0

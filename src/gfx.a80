@@ -34,7 +34,8 @@ GSPAGE          equ $C800               ; missile / explosion slot arrays (game.
 BIT3PLANE       equ $C900               ; 32 lines x 32 bytes (line = arcade y)
 TB_B3X          equ $CD00               ; [x] x >> 3
 TB_B3M          equ $CE00               ; [x] $80 >> (x & 7)
-TB_SPAN         equ $CF00               ; (spare)
+TB_B3FREE       equ $CF00               ; [byte] high-nibble bits of the pixels
+                                        ; showing colour 0/1 (low bit clear)
 SCROLL_SAVE     equ $D000               ; spare work area
 
 ;-----------------------------------------------------------------------------
@@ -115,6 +116,18 @@ InitGfxTables:
         dec     h
         inc     l
         jr      nz, .b3
+
+        ld      hl, TB_B3FREE
+.fr:    ld      a, l
+        add     a, a
+        add     a, a
+        add     a, a
+        add     a, a
+        cpl
+        and     $f0
+        ld      (hl), a
+        inc     l
+        jr      nz, .fr
         ret
 
 ;-----------------------------------------------------------------------------

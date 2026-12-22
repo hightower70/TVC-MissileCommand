@@ -1865,77 +1865,88 @@ TxscResetStream:
         ld      (txsc_credits), a
         ret
 
+; ScrollText - the arcade's step every other frame: next letter, then a
+; one-pixel shift.  MainLoop calls it first thing after the bottom
+; interrupt, so the 8 text lines (TVC lines 231..238, just above that
+; interrupt) are rewritten while the beam is elsewhere: it is back on line
+; 231 about 61500 T later.  The letter (UpdateScrollText, up to ~19000 T)
+; and the shift (~35000 T) go in separate frames, strictly alternating, so
+; each fits with room to spare.  A frame that starts late (the previous one
+; ran over) does neither, so the beam never shows half-shifted lines.
 ScrollText:
+        ld      hl, scroll_due
         ld      a, (game_frame_ctr)
         rrca
-        ret     c
-        call    UpdateScrollText
+        jr      c, .odd
+        ld      (hl), 1                 ; even frame: a shift is due
+.odd:   ld      a, (frame_fresh)
+        or      a
+        ret     z                       ; late in the frame: next one
+        ld      a, (letter_due)
+        or      a
+        jr      z, .shift
+        xor     a
+        ld      (letter_due), a
+        jp      UpdateScrollText        ; next letter (or stream reset)
+.shift: ld      a, (hl)
+        or      a
+        ret     z
+        ld      (hl), 0
+        inc     a
+        ld      (letter_due), a         ; the letter before the next shift
         ; shift the 3rd-bit plane of lines 7..0 one pixel to the left,
         ; feeding in 1s (city background colour) on the right
         ld      hl, BIT3PLANE + 7 * 32 + 31
         ld      c, 8
 .b3row: scf
-        ld      b, 32
-.b3:    rl      (hl)
-        dec     hl
-        djnz    .b3
+        dup     32
+        rl      (hl)
+        dec     l
+        edup
         dec     c
         jr      nz, .b3row
         ; re-derive the TVC pixels: pixels showing colour 0/1 take the new
-        ; 3rd bit, anything else (2bpp drawing) stays where it is
-        ld      c, 7
-.row:   push    bc
-        ld      h, TB_ROWLO >> 8
-        ld      l, c
+        ; 3rd bit, anything else (2bpp drawing) stays where it is:
+        ;   new = old ^ ((old ^ bit3) & TB_B3FREE[old])
+        ld      b, 7
+.row:   ld      h, TB_ROWLO >> 8
+        ld      l, b
         ld      e, (hl)
         inc     h
-        ld      d, (hl)                 ; DE = TVC row start
-        ld      a, c
+        ld      d, (hl)                 ; DE = TVC row start (64-aligned)
+        ld      a, b
         rrca
         rrca
         rrca
+        ld      ixl, a
+        ld      ixh, BIT3PLANE >> 8     ; IX = 3rd-bit row (y < 8)
+        ld      h, TB_B3FREE >> 8
+.n = 0
+        dup     32
+        ld      c, (ix + .n)
+        ld      a, (de)                 ; pixels 0..3: bits 7..4
         ld      l, a
-        ld      h, BIT3PLANE >> 8       ; HL = 3rd-bit row (y < 8)
-        ld      b, 32
-.byte:  push    bc
-        ld      a, (hl)
-        and     $f0
-        ld      b, a
-        call    .merge
-        ld      a, (hl)
-        add     a, a
-        add     a, a
-        add     a, a
-        add     a, a
-        ld      b, a
-        call    .merge
-        inc     hl
-        pop     bc
-        djnz    .byte
-        pop     bc
-        dec     c
-        jp      p, .row
-        ret
-; .merge - B = four 3rd bits (high nibble), (DE) = TVC byte; DE++
-.merge: ld      a, (de)
-        and     $0f
-        add     a, a
-        add     a, a
-        add     a, a
-        add     a, a
-        or      $0f                     ; keep mask
-        ld      c, a
-        ld      a, (de)
-        and     c
-        push    af
-        ld      a, c
-        cpl
-        and     b
-        ld      c, a
-        pop     af
-        or      c
+        xor     c
+        and     (hl)
+        xor     l
         ld      (de), a
-        inc     de
+        inc     e
+        ld      a, (de)                 ; pixels 4..7: bits 3..0
+        ld      l, a
+        ld      a, c
+        rlca
+        rlca
+        rlca
+        rlca
+        xor     l
+        and     (hl)
+        xor     l
+        ld      (de), a
+        inc     e
+.n = .n + 1
+        edup
+        dec     b
+        jp      p, .row
         ret
 
 UpdateScrollText:
@@ -2085,18 +2096,13 @@ SetBottomBit3:
         inc     h
         ld      d, (hl)
         ex      de, hl
+        ld      d, TB_B3FREE >> 8
         ld      b, 64
-.b:     ld      a, (hl)                 ; slot 0 -> slot 1 (low nibble clear)
-        and     $0f
-        add     a, a
-        add     a, a
-        add     a, a
-        add     a, a
-        cpl
-        and     $f0
-        or      (hl)
+.b:     ld      e, (hl)                 ; colour 0 -> 1 (low nibble bit clear)
+        ld      a, (de)
+        or      e
         ld      (hl), a
-        inc     hl
+        inc     l                       ; (a row never crosses a page)
         djnz    .b
         dec     c
         jp      p, .row
@@ -2237,6 +2243,8 @@ ppc_y:          db 0
 hs_vert:        db 0
 hs_idx:         db 0
 txsc_credits:   db $ff
+scroll_due:     db 0                    ; a shift is waiting for a fresh frame
+letter_due:     db 1                    ; UpdateScrollText goes before the next shift
 txsc_out_idx:   db 0
 txsc_char_delay: db 0
 txsc_msg_offset: db 0

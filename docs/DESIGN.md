@@ -132,9 +132,9 @@ same arcade coordinates (y counts up from the bottom; TVC row = 238 - y).
 | `mouse.a80` | mouse: TVC256k++ USB mouse or a Microsoft mouse on the serial card, the timer interrupt that goes with the serial mouse |
 | `font.a80` | character set |
 
-The older modules (`video`, `text`, `blast`, `score`, `cities`, `playfield`,
-`sprites`, `crosshair`, `scroller`, `intro`, `hiscore`, `icbm`, `abm`) are no
-longer assembled; they are kept only for reference.
+The older modules from before the arcade translation (`video`, `text`,
+`blast`, `score`, `cities`, `playfield`, `sprites`, `crosshair`, `scroller`,
+`intro`, `hiscore`, `icbm`, `abm`) have been removed.
 
 ### Memory
 Paging `$90` during the game: U0, U1, video at `$8000`, U3 at `$C000`. U3 holds
@@ -160,6 +160,31 @@ a band edge (y 26..31) and scales above 4 go through the per-pixel
 `DrawGlyphSlow`. In the emulator both paths gave identical video memory in 180
 random sky cases (mostly scaled glyphs) and identical video memory and bit-3
 plane in 180 random ground-band cases.
+
+### Scrolling attract text
+As in the arcade, every other frame the next letter is drawn at the right edge
+of the bottom 8 lines (arcade y 0..7, TVC lines 231..238) and the 3rd-bit
+plane of those lines is shifted one pixel left; the video bytes are then
+re-derived from the plane, keeping any 2bpp drawing:
+`new = old ^ ((old ^ bit3) & TB_B3FREE[old])`, where `TB_B3FREE` gives the
+pixels showing colour 0/1. That loop is unrolled, 32 plane bytes per line.
+
+To keep the beam from showing half-shifted lines (which made the letters lean
+like italics), the work is synchronised to the raster:
+- `MainLoop` calls `ScrollText` first, before the game's work, so it starts
+  ~6000 T after the bottom interrupt (line 236), when the beam has just left
+  the text. The beam is back on line 231 about 61500 T later.
+- The letter (up to ~19000 T) and the shift with the re-derive (~35000 T) run
+  in separate frames, strictly alternating, so each ends by ~53000 T after the
+  bottom interrupt, with any mouse card.
+- A frame that starts late (`frame_fresh` clear: the previous frame ran over
+  and `MainLoop` did not have to wait) does neither; the step waits for the
+  next frame. In the attract demo game about a fifth of the frames are late.
+
+Before, one step (letter, shift and a per-pixel re-derive) took ~112000 T,
+almost two frames, ran whenever the main loop got to it, and the beam crossed
+every step. In the emulator: 0 of ~800 steps overlap the beam now, in each of
+the setups none, serial mouse and TVC256k++ mouse.
 
 ### Colours
 The arcade has 8 colours; Gfx4 has 4 per line. The screen is split by a raster
