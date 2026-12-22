@@ -1,0 +1,88 @@
+;=============================================================================
+; Missile Command for Videoton TV-Computer - definitions
+; (equates cross-checked against docs/HARDWARE.md and hightower70's TVC projects)
+;=============================================================================
+
+; --- Program load address (BASIC program area) ---
+PROGRAM_START_ADDRESS equ 6639          ; $19EF
+
+; --- System memory addresses / mirrors ---
+P_SAVE           equ $0003              ; memory-paging mirror (write before OUT $02)
+IT_VECTOR_ADDR   equ $003E              ; interrupt jump-vector (pointer) used by ROM
+GRAPH_MODE_MIRROR equ $0B13             ; port $06 mirror (graphics mode + sound vol)
+BORDER_VAR       equ $0B4F              ; border colour system var (OS pushes to port 0)
+VIDEOMEM         equ $8000              ; video RAM base when paged into page 2
+
+; --- Ports ---
+BORDER_PORT       equ $00               ; border colour (odd-bit IGRB: I7 G5 R3 B1)
+PAGE_REG          equ $02               ; memory paging
+GRAPHICS_MODE_REG equ $06               ; bits0-1 mode (Gfx4=1) + vol + strobe
+IRQ_CLEAR_PORT    equ $07               ; write any value to clear raster/sound IRQ
+KBD_ROW_SELECT    equ $03               ; bits0-3 select keyboard matrix row
+KBD_ROW_READ      equ $58               ; read selected keyboard row
+IRQ_STATUS_PORT   equ $59               ; bit4 = raster/sound IRQ request
+PAL0              equ $60               ; palette colour 0 (Gfx4 even-bit IGRB)
+PAL1              equ $61
+PAL2              equ $62
+PAL3              equ $63
+CRTC_ADDRESS      equ $70               ; CRTC 6845 register select
+CRTC_DATA         equ $71               ; CRTC 6845 register data
+
+; --- Memory paging constants (bits 2-7 of port $02) ---
+P_U0_U1_U2_SYS    equ $70               ; default: user RAM + SYS ROM
+P_U0_U1_VID_SYS   equ $50               ; video RAM in page 2, SYS ROM in page 3
+P_U0_U1_U2_U3     equ $B0               ; full 64K RAM
+P_U0_U1_VID_U3    equ $90               ; video in page 2, U3 RAM in page 3
+
+; --- RST 30h function codes ---
+RST_VMODE         equ $04               ; C = mode (0:Gfx2 1:Gfx4 2:Gfx16)
+RST_PAL           equ $0C               ; DE -> 4 palette bytes
+
+; --- Graphics mode ---
+GMODE_GFX4        equ 1                 ; 256x240, 4 colours
+
+; --- Master 16-colour INDICES (0-15) for the ROM PAL function.
+;     Bit order I,G,R,B (bit3..bit0); add IDX_BRIGHT for the intensity variant.
+IDX_BLACK   equ 0
+IDX_BLUE    equ 1
+IDX_RED     equ 2
+IDX_MAGENTA equ 3
+IDX_GREEN   equ 4
+IDX_CYAN    equ 5
+IDX_YELLOW  equ 6
+IDX_GRAY    equ 7
+IDX_INT     equ 8
+IDX_WHITE   equ IDX_INT + IDX_GRAY
+
+; --- Direct palette-PORT bytes (out $60-$63): even-bit spread B=bit0 R=bit2 G=bit4 I=bit6.
+;     NOTE: only for direct port writes; the ROM PAL function wants the indices above.
+COL_BLACK   equ $00
+COL_BLUE    equ $01
+COL_RED     equ $04
+COL_MAGENTA equ $05
+COL_GREEN   equ $10
+COL_CYAN    equ $11
+COL_YELLOW  equ $14
+COL_WHITE   equ $15
+COL_INT     equ $40                     ; add to any colour for the bright variant
+
+; --- Border-port bytes (out $00): odd-bit spread B=bit1 R=bit3 G=bit5 I=bit7.
+BORDER_BLACK equ $00
+BORDER_RED   equ $08
+
+; --- Solid-colour Gfx4 bytes (all 4 pixels = colour c) ---
+SOLID_C0    equ $00
+SOLID_C1    equ $0F
+SOLID_C2    equ $F0
+SOLID_C3    equ $FF
+
+; --- Screen geometry ---
+SCREEN_PITCH equ 64                     ; bytes per line (all modes)
+SCREEN_ROWS  equ 240
+
+; SETIX - IX = GSPAGE + $80 + A (slot arrays, see game.a80); A = A + $80
+        MACRO SETIX
+        add     a, $80
+        ld      ixl, a
+        ld      ixh, GSPAGE >> 8
+        ENDM

@@ -1,0 +1,1775 @@
+;=============================================================================
+; gfx.a80 - arcade-style pixel access on the TVC Graphics-4 screen
+;
+; All game code works in ARCADE coordinates: x 0..255 left->right, y 0..230
+; bottom->top (y=0 is the bottom line). TVC pixel row = 238 - y.
+;
+; Arcade colours are 3-bit indices 0..7. Above arcade line 32 only the two high
+; bits exist (colour index = 2bpp << 1); the bottom 32 lines have a 3rd bit
+; (the "bit3 plane", used for the terrain / city backdrop = colour 1).  We keep
+; that 3rd bit in a 1bpp shadow plane so the arcade drawing rules work.
+;
+; On the TVC there are only 4 colours per pixel, so the screen has two palette
+; bands (raster split, see irq.a80):
+;   sky    (y >= SPLIT_ARCY): slot = colour >> 1        (arcade entries 0,2,4,6)
+;   ground (y <  SPLIT_ARCY): slot = low_map[colour]    (0, 1, 7, 3 / cycling 4)
+;
+; Video RAM is permanently paged in at $8000 (paging $90: U0 U1 VID U3).
+; Lookup tables and large work areas live in U3 ($C000..).
+;=============================================================================
+
+PAGE_GAME       equ $90                 ; U0, U1, VID, U3
+SPLIT_ARCY      equ 26                  ; first sky line (arcade y)
+
+; --- U3 work area (not part of the loaded image) ---
+TB_ROWLO        equ $C000               ; [y] low byte of row address
+TB_ROWHI        equ $C100               ; [y] high byte of row address
+TB_XBYTE        equ $C200               ; [x] x >> 2
+TB_KEEP         equ $C300               ; [x] mask keeping the other 3 pixels
+TB_OR0          equ $C400               ; [x] slot 0 bits (all zero)
+TB_OR1          equ $C500               ; [x] slot 1 bits
+TB_OR2          equ $C600               ; [x] slot 2 bits
+TB_OR3          equ $C700               ; [x] slot 3 bits
+GSPAGE          equ $C800               ; missile / explosion slot arrays (game.a80)
+BIT3PLANE       equ $C900               ; 32 lines x 32 bytes (line = arcade y)
+TB_B3X          equ $CD00               ; [x] x >> 3
+TB_B3M          equ $CE00               ; [x] $80 >> (x & 7)
+TB_SPAN         equ $CF00               ; (spare)
+SCROLL_SAVE     equ $D000               ; spare work area
+
+;-----------------------------------------------------------------------------
+; InitGfxTables - build the lookup tables in U3 (U3 must be paged in)
+;-----------------------------------------------------------------------------
+InitGfxTables:
+        ld      hl, TB_ROWLO
+.row:   ld      a, l                    ; y
+        cp      239
+        jr      c, .rok
+        ld      a, 238                  ; off the top -> row 0
+.rok:   ld      c, a
+        ld      a, 238
+        sub     c                       ; TVC row
+        ld      b, a
+        and     3
+        rrca
+        rrca                            ; (row & 3) << 6
+        ld      (hl), a
+        inc     h
+        ld      a, b
+        srl     a
+        srl     a
+        add     a, VIDEOMEM >> 8
+        ld      (hl), a
+        dec     h
+        inc     l
+        jr      nz, .row
+
+        ld      hl, TB_XBYTE
+.col:   ld      a, l
+        srl     a
+        srl     a
+        ld      (hl), a                 ; XBYTE
+        ld      a, l
+        and     3
+        ld      b, a
+        ld      a, $88                  ; pixel 0 bits (both nibbles)
+        jr      z, .m0
+.msh:   srl     a
+        djnz    .msh
+.m0:    ld      c, a                    ; pixel bits
+        inc     h
+        cpl
+        ld      (hl), a                 ; KEEP
+        inc     h
+        ld      (hl), 0                 ; OR0
+        inc     h
+        ld      a, c
+        and     $F0
+        ld      (hl), a                 ; OR1 (colour bit 0 = high nibble bit)
+        inc     h
+        ld      a, c
+        and     $0F
+        ld      (hl), a                 ; OR2 (colour bit 1 = low nibble bit)
+        inc     h
+        ld      (hl), c                 ; OR3
+        ld      h, TB_XBYTE >> 8
+        inc     l
+        jr      nz, .col
+
+        ld      hl, TB_B3X
+.b3:    ld      a, l
+        rrca
+        rrca
+        rrca
+        and     $1F
+        ld      (hl), a
+        inc     h
+        ld      a, l
+        and     7
+        ld      b, a
+        ld      a, $80
+        jr      z, .b30
+.b3s:   rrca
+        djnz    .b3s
+.b30:   ld      (hl), a
+        dec     h
+        inc     l
+        jr      nz, .b3
+        ret
+
+;-----------------------------------------------------------------------------
+; Video helpers
+;-----------------------------------------------------------------------------
+; ClearVideo - whole screen (and bit3 plane) to colour 0
+ClearVideo:
+        ld      hl, VIDEOMEM
+        ld      de, VIDEOMEM + 1
+        ld      bc, 240 * 64 - 1
+        ld      (hl), 0
+        ldir
+ClearBit3:
+        ld      hl, BIT3PLANE
+        ld      de, BIT3PLANE + 1
+        ld      bc, 32 * 32 - 1
+        ld      (hl), 0
+        ldir
+        ret
+
+; ClearVideoPartial - arcade ClearScreenPartial: clears lines 230..68 (y),
+; i.e. everything above the bottom 68 lines.
+ClearVideoPartial:
+        ld      hl, VIDEOMEM
+        ld      de, VIDEOMEM + 1
+        ld      bc, (238 - 67) * 64 - 1  ; TVC rows 0..170 (y 238..68)
+        ld      (hl), 0
+        ldir
+        ret
+
+;-----------------------------------------------------------------------------
+; B3Addr - bit3 plane address for (B=x, C=y<32)
+;   out: HL = byte address, E = bit mask.  Destroys A, D.
+;-----------------------------------------------------------------------------
+B3Addr:
+        ld      a, c
+        and     7
+        rrca
+        rrca
+        rrca                            ; (y & 7) << 5
+        ld      l, a
+        ld      d, TB_B3X >> 8
+        ld      e, b
+        ld      a, (de)
+        or      l
+        ld      l, a
+        ld      a, c
+        rrca
+        rrca
+        rrca
+        and     3
+        add     a, BIT3PLANE >> 8
+        ld      h, a
+        ld      d, TB_B3M >> 8
+        ld      a, (de)
+        ld      e, a
+        ret
+
+;-----------------------------------------------------------------------------
+; PlotA - set pixel (B=x, C=y) to arcade colour A (0..7), including the 3rd
+;   colour bit on the bottom 32 lines (arcade "MADSEL" write).
+;   Preserves B, C. Destroys AF, DE, HL, AF'.
+;-----------------------------------------------------------------------------
+PlotA:
+        ex      af, af'
+        ld      a, c
+        cp      32
+        jr      c, PlotA_low
+        ex      af, af'
+PlotA_top:                              ; A = colour, y >= SPLIT_ARCY
+        and     6
+        rrca
+PlotSlot:                               ; A = slot 0..3 (B=x, C=y)
+        add     a, TB_OR0 >> 8
+        ld      (.pg + 1), a            ; (not used by the interrupts)
+        ld      h, TB_ROWLO >> 8
+        ld      l, c
+        ld      e, (hl)
+        inc     h
+        ld      d, (hl)
+        inc     h
+        ld      l, b
+        ld      a, (hl)
+        add     a, e
+        ld      e, a                    ; DE = byte address
+        inc     h                       ; KEEP page
+        ld      a, (de)
+        and     (hl)
+.pg:    ld      h, TB_OR0 >> 8          ; (patched: OR page)
+        or      (hl)
+        ld      (de), a
+        ret
+
+PlotA_low:
+        ex      af, af'
+        ld      (pl_col), a
+        push    af
+        call    B3Addr
+        pop     af
+        rrca                            ; colour bit 0 -> carry
+        ld      a, (hl)
+        jr      nc, .clr
+        or      e
+        jr      .st
+.clr:   ld      d, a
+        ld      a, e
+        cpl
+        and     d
+.st:    ld      (hl), a
+        ld      a, (pl_col)
+PlotLowSlot:                            ; A = 3-bit colour, y < 32
+        ld      e, a
+        ld      a, c
+        cp      SPLIT_ARCY
+        ld      a, e
+        jr      nc, PlotA_top
+        push    hl
+        ld      hl, low_map
+        ld      d, 0
+        add     hl, de
+        ld      a, (hl)
+        pop     hl
+        jr      PlotSlot
+
+;-----------------------------------------------------------------------------
+; PlotK - set pixel (B=x, C=y) to colour A but KEEP the 3rd colour bit
+;   (arcade writes to the normal 2bpp RAM).  Preserves B, C.
+;-----------------------------------------------------------------------------
+PlotK:
+        ex      af, af'
+        ld      a, c
+        cp      32
+        jr      c, .low
+        ex      af, af'
+        jr      PlotA_top
+.low:   ex      af, af'
+        and     6
+        ld      (pl_col), a
+        call    B3Addr
+        ld      a, (hl)
+        and     e
+        ld      a, (pl_col)
+        jr      z, PlotLowSlot
+        inc     a
+        jr      PlotLowSlot
+
+;-----------------------------------------------------------------------------
+; ReadSlot - A = TVC pixel slot (0..3) at (B=x, C=y). Preserves BC.
+;-----------------------------------------------------------------------------
+ReadSlot:
+        ld      h, TB_ROWLO >> 8
+        ld      l, c
+        ld      e, (hl)
+        inc     h
+        ld      d, (hl)
+        inc     h
+        ld      l, b
+        ld      a, (hl)
+        add     a, e
+        ld      e, a
+        ld      h, TB_OR3 >> 8
+        ld      a, (de)
+        and     (hl)                    ; this pixel's bits only
+        ret     z
+        ld      h, TB_OR1 >> 8
+        and     (hl)                    ; slot 1 bit?
+        ld      a, (de)
+        jr      z, .no1
+        ld      h, TB_OR2 >> 8
+        and     (hl)
+        ld      a, 1
+        ret     z
+        ld      a, 3
+        ret
+.no1:   ld      a, 2
+        ret
+
+;-----------------------------------------------------------------------------
+; ReadColorHi - arcade-style read of the two high colour bits at (B,C):
+;   returns A = 2bpp value (0..3) as the sky band sees it. Preserves BC.
+;   (In the ground band a slot does not map back uniquely; slot 3 there
+;   is reported as 1 so that it never looks like an explosion.)
+;-----------------------------------------------------------------------------
+ReadColorHi:
+        call    ReadSlot
+        ld      e, a
+        ld      a, c
+        cp      SPLIT_ARCY
+        ld      a, e
+        ret     nc
+        ld      hl, low_rmap
+        ld      d, 0
+        add     hl, de
+        ld      a, (hl)
+        ret
+
+; ground band: 3-bit colour -> TVC slot
+low_map:        db 0, 1, 3, 3, 3, 3, 2, 2
+; ground band: slot -> 2bpp value seen by the game
+low_rmap:       db 0, 0, 3, 1
+
+pl_col:         db 0
+
+;-----------------------------------------------------------------------------
+; Glyph drawing (arcade DrawGlyphPtr)
+;   gl_x, gl_y   : centre (left = x-4, top = y+4)
+;   gl_ptr       : 8-byte glyph, byte 7 = top row, MSB = left
+;   gl_fg, gl_bg : arcade colours 0..7
+;   gl_pres      : bit7 set -> leave background pixels alone
+;   gl_hs, gl_vs : horizontal / vertical scale
+;-----------------------------------------------------------------------------
+DrawGlyph:
+        ; ---- byte-wise fast path: whole glyph in the sky band (y >= 32,
+        ; no 3rd colour bit), no clipping at the top, no wrap at the right ----
+        ld      a, (gl_y)
+        add     a, 4
+        jp      c, DrawGlyphSlow
+        cp      239
+        jp      nc, DrawGlyphSlow
+        ld      (fg_top), a
+        ld      b, a
+        ld      a, (gl_vs)
+        add     a, a
+        add     a, a
+        add     a, a                    ; 8 * vs lines
+        ld      c, a
+        ld      a, b
+        inc     a
+        sub     c                       ; bottom line
+        jp      c, DrawGlyphSlow
+        cp      32
+        ld      a, 0
+        jr      nc, .band               ; wholly in the sky band
+        ld      a, b
+        cp      SPLIT_ARCY
+        jp      nc, DrawGlyphSlow       ; across the band edges: per pixel
+        ld      a, 1                    ; wholly in the ground band
+.band:  ld      (fg_low), a
+        ld      a, (gl_hs)
+        dec     a
+        cp      4
+        jp      nc, DrawGlyphSlow       ; scale 1..4 only
+        inc     a
+        add     a, a
+        add     a, a
+        add     a, a                    ; 8 * hs pixels
+        ld      c, a
+        ld      a, (gl_x)
+        sub     4
+        jp      c, DrawGlyphSlow
+        ld      b, a                    ; left x
+        dec     a
+        add     a, c                    ; right x
+        jp      c, DrawGlyphSlow
+        ; byte column and pixel shift
+        ld      a, b
+        rrca
+        rrca
+        and     $3F
+        ld      (fg_col), a
+        ld      a, b
+        and     3
+        ld      (fg_sh), a
+        ; fill bytes of the two colours: slot = colour >> 1,
+        ; slot bit 0 = high nibble, bit 1 = low nibble
+        ; (ground band: slot = low_map[colour])
+        ld      a, (gl_fg)
+        call    .fillc
+        ld      (fg_fgb), a
+        ld      a, (gl_bg)
+        call    .fillc
+        ld      (fg_bgb), a
+        ld      a, (fg_low)
+        or      a
+        call    nz, .b3set
+        push    ix
+        ; scaled glyphs: bytes per line and the covered-pixel nibbles, which
+        ; are the same for every row (8 * hs ones after x & 3 zeros)
+        ld      a, (gl_hs)
+        cp      1
+        jr      z, .nosc
+        add     a, a
+        add     a, a
+        add     a, a
+        ld      hl, fg_sh
+        add     a, (hl)
+        add     a, 3
+        rrca
+        rrca
+        and     $3F
+        ld      (fg_nb), a
+        call    .gbclr
+        ld      a, (gl_hs)
+        ld      b, a
+        ld      hl, fg_gb
+.ff:    ld      (hl), $FF
+        inc     hl
+        djnz    .ff
+        call    .shr
+        ld      ix, fg_gb
+        ld      hl, fg_extn
+        ld      c, 0
+.ex:    ld      a, (ix + 0)
+        bit     0, c
+        jr      nz, .exl
+        rrca
+        rrca
+        rrca
+        rrca
+.exl:   and     $0F
+        push    hl
+        add     a, dup_tbl & $FF
+        ld      l, a
+        ld      h, dup_tbl >> 8
+        ld      a, (hl)                 ; nibble -> byte mask
+        pop     hl
+        ld      (hl), a
+        inc     hl
+        bit     0, c
+        jr      z, .exn
+        inc     ix
+.exn:   inc     c
+        ld      a, (fg_nb)
+        cp      c
+        jr      nz, .ex
+.nosc:  ld      hl, (gl_ptr)
+        ld      de, 7
+        add     hl, de                  ; top row byte
+        ld      (fg_src), hl
+        ld      a, (fg_top)
+        ld      (fg_line), a
+        ld      a, 8
+        ld      (gl_rows), a
+
+.grow:  ; ---- build the row: (value, mask) per screen byte ----
+        ld      hl, (fg_src)
+        ld      c, (hl)
+        dec     hl
+        ld      (fg_src), hl
+        ld      a, (fg_low)
+        or      a
+        jr      z, .nb1
+        ld      a, (gl_hs)
+        dec     a
+        call    z, .b3row1
+.nb1:   ld      hl, fg_buf
+        ld      a, (gl_hs)
+        dec     a
+        jr      nz, .gscale
+        ; scale 1: shift the glyph byte (and an $FF "covered" byte) by
+        ; 4 - (x & 3) and cut the 12 bits into 3 nibbles (2 when aligned)
+        push    hl
+        ld      a, (fg_sh)
+        ld      b, a
+        ld      a, 4
+        sub     b
+        ld      b, a
+        ld      h, 0
+        ld      l, c
+        ld      de, $00FF
+.g1sh:  add     hl, hl
+        ex      de, hl
+        add     hl, hl
+        ex      de, hl
+        djnz    .g1sh
+        ld      (fg_v), hl
+        ld      (fg_e), de
+        pop     hl
+        ld      a, (fg_v + 1)
+        and     $0F
+        ld      d, a
+        ld      a, (fg_e + 1)
+        and     $0F
+        ld      e, a
+        call    .flush
+        ld      a, (fg_v)
+        rrca
+        rrca
+        rrca
+        rrca
+        and     $0F
+        ld      d, a
+        ld      a, (fg_e)
+        rrca
+        rrca
+        rrca
+        rrca
+        and     $0F
+        ld      e, a
+        call    .flush
+        ld      a, (fg_sh)
+        or      a
+        jp      z, .gend
+        ld      a, (fg_v)
+        and     $0F
+        ld      d, a
+        ld      a, (fg_e)
+        and     $0F
+        ld      e, a
+        call    .flush
+        jp      .gend
+.gscale:
+        ; scale 2..4: build the scaled row (up to 32 pixels) from the nibble
+        ; tables in fg_gb, shift it right by x & 3, cut it into nibbles
+        push    hl
+        call    .gbclr
+        ld      a, (gl_hs)
+        cp      3
+        jr      z, .s3
+        jr      c, .s2
+        ld      a, c                    ; scale 4: two words
+        call    .hinib
+        add     a, a
+        ld      hl, scale4_tbl
+        add     a, l
+        ld      l, a
+        ld      a, (hl)
+        ld      (fg_gb), a
+        inc     hl
+        ld      a, (hl)
+        ld      (fg_gb + 1), a
+        ld      a, c
+        and     $0F
+        add     a, a
+        ld      hl, scale4_tbl
+        add     a, l
+        ld      l, a
+        ld      a, (hl)
+        ld      (fg_gb + 2), a
+        inc     hl
+        ld      a, (hl)
+        ld      (fg_gb + 3), a
+        jr      .gsh
+.s2:    ld      a, c                    ; scale 2: two bytes
+        call    .hinib
+        ld      hl, scale2_tbl
+        add     a, l
+        ld      l, a
+        ld      a, (hl)
+        ld      (fg_gb), a
+        ld      a, c
+        and     $0F
+        ld      hl, scale2_tbl
+        add     a, l
+        ld      l, a
+        ld      a, (hl)
+        ld      (fg_gb + 1), a
+        jr      .gsh
+.s3:    ld      a, c                    ; scale 3: two 12-bit halves
+        call    .hinib
+        add     a, a
+        ld      hl, scale3a_tbl
+        add     a, l
+        ld      l, a
+        ld      a, (hl)
+        ld      (fg_gb), a
+        inc     hl
+        ld      b, (hl)                 ; low nibble of the left half
+        ld      a, c
+        and     $0F
+        add     a, a
+        ld      hl, scale3b_tbl
+        add     a, l
+        ld      l, a
+        ld      a, (hl)
+        or      b
+        ld      (fg_gb + 1), a
+        inc     hl
+        ld      a, (hl)
+        ld      (fg_gb + 2), a
+.gsh:   call    .shr
+        ld      a, (fg_low)
+        or      a
+        call    nz, .b3rows
+        pop     hl
+        ; compile the row straight from the nibbles (see .compile)
+        ld      de, fg_code
+        ld      ix, fg_gb
+        ld      c, 0                    ; nibble index
+        ld      a, (fg_nb)
+        ld      b, a
+.fe:    ld      a, (ix + 0)
+        call    .hinib
+        call    .emitn
+        dec     b
+        jr      z, .fdone
+        ld      a, (ix + 0)
+        and     $0F
+        call    .emitn
+        inc     ix
+        djnz    .fe
+.fdone: ld      a, $C9                  ; ret
+        ld      (de), a
+        ld      a, (gl_vs)
+        ld      (gl_vc), a
+        jp      .cline
+.gend:  ld      de, fg_buf
+        or      a
+        sbc     hl, de
+        ld      a, l
+        rrca
+        ld      (fg_nb), a              ; bytes per line
+
+        ; ---- write it to gl_vs lines ----
+        ld      a, (gl_vs)
+        ld      (gl_vc), a
+        dec     a
+        jr      nz, .compile            ; several lines: compile the row
+.wline: ld      a, (fg_low)
+        or      a
+        ld      a, (fg_line)
+        call    nz, .b3line
+        ld      a, (fg_line)
+        ld      l, a
+        dec     a
+        ld      (fg_line), a
+        ld      h, TB_ROWLO >> 8
+        ld      a, (fg_col)
+        add     a, (hl)
+        ld      e, a
+        inc     h
+        ld      d, (hl)                 ; DE = first byte
+        ld      hl, fg_buf
+        ld      a, (fg_nb)
+        ld      c, a
+.wbyte: ld      a, (de)
+        ld      b, a
+        xor     (hl)
+        inc     hl
+        and     (hl)
+        inc     hl
+        xor     b
+        ld      (de), a
+        inc     e
+        dec     c
+        jr      nz, .wbyte
+        ld      a, (gl_vc)
+        dec     a
+        ld      (gl_vc), a
+        jr      nz, .wline
+.nrow:  ld      a, (gl_rows)
+        dec     a
+        ld      (gl_rows), a
+        jp      nz, .grow
+        pop     ix
+        ret
+
+        ; ---- the row as code: per byte (HL = screen byte)
+        ;   whole byte : ld (hl), value
+        ;   part       : ld a, (hl) / and ~mask / or value & mask / ld (hl), a
+        ;   untouched  : nothing
+        ; each followed by inc l; then called once per line ----
+.compile:
+        ld      hl, fg_buf
+        ld      de, fg_code
+        ld      a, (fg_nb)
+        ld      b, a
+.cb:    ld      c, (hl)                 ; value
+        inc     hl
+        ld      a, (hl)                 ; mask
+        inc     hl
+        or      a
+        jr      z, .cinc
+        inc     a
+        jr      z, .cfull
+        dec     a
+        push    hl
+        ld      l, a
+        ld      a, $7E                  ; ld a, (hl)
+        ld      (de), a
+        inc     de
+        ld      a, $E6                  ; and n
+        ld      (de), a
+        inc     de
+        ld      a, l
+        cpl
+        ld      (de), a
+        inc     de
+        ld      a, $F6                  ; or n
+        ld      (de), a
+        inc     de
+        ld      a, c
+        and     l
+        ld      (de), a
+        inc     de
+        ld      a, $77                  ; ld (hl), a
+        ld      (de), a
+        inc     de
+        pop     hl
+        jr      .cinc
+.cfull: ld      a, $36                  ; ld (hl), n
+        ld      (de), a
+        inc     de
+        ld      a, c
+        ld      (de), a
+        inc     de
+.cinc:  ld      a, $2C                  ; inc l
+        ld      (de), a
+        inc     de
+        djnz    .cb
+        ld      a, $C9                  ; ret
+        ld      (de), a
+.cline: ld      a, (fg_low)
+        or      a
+        ld      a, (fg_line)
+        call    nz, .b3line
+        ld      a, (fg_line)
+        ld      l, a
+        dec     a
+        ld      (fg_line), a
+        ld      h, TB_ROWLO >> 8
+        ld      a, (fg_col)
+        add     a, (hl)
+        ld      e, a
+        inc     h
+        ld      h, (hl)
+        ld      l, e                    ; HL = first byte
+        call    fg_code
+        ld      a, (gl_vc)
+        dec     a
+        ld      (gl_vc), a
+        jr      nz, .cline
+        jr      .nrow
+
+; .emitn - append the code for one screen byte: A = glyph pixel nibble,
+; C = its index (incremented), DE = code pointer
+.emitn: add     a, dup_tbl & $FF
+        ld      l, a
+        ld      h, dup_tbl >> 8
+        ld      l, (hl)                 ; L = glyph pixel mask
+        ld      a, (gl_pres)
+        or      a
+        jp      p, .epnt
+        ld      a, (fg_fgb)             ; keep the background:
+        ld      h, a                    ;   value = fg, mask = glyph pixels
+        jr      .eout
+.epnt:  ld      a, (fg_fgb)             ; paint it:
+        ld      h, a                    ;   value = fg on glyph pixels, else bg
+        ld      a, (fg_bgb)
+        xor     h
+        and     l
+        ld      h, a
+        ld      a, (fg_bgb)
+        xor     h
+        ld      h, a
+        push    hl
+        ld      hl, fg_extn
+        ld      a, c
+        add     a, l
+        ld      l, a
+        ld      a, (hl)                 ;   mask = covered pixels
+        pop     hl
+        ld      l, a
+.eout:  inc     c
+        ld      a, l                    ; H = value, L = mask
+        or      a
+        jr      z, .einc
+        inc     a
+        jr      z, .efull
+        ld      a, $7E                  ; ld a, (hl)
+        ld      (de), a
+        inc     de
+        ld      a, $E6                  ; and ~mask
+        ld      (de), a
+        inc     de
+        ld      a, l
+        cpl
+        ld      (de), a
+        inc     de
+        ld      a, $F6                  ; or value & mask
+        ld      (de), a
+        inc     de
+        ld      a, h
+        and     l
+        ld      (de), a
+        inc     de
+        ld      a, $77                  ; ld (hl), a
+        ld      (de), a
+        inc     de
+        jr      .einc
+.efull: ld      a, $36                  ; ld (hl), value
+        ld      (de), a
+        inc     de
+        ld      a, h
+        ld      (de), a
+        inc     de
+.einc:  ld      a, $2C                  ; inc l
+        ld      (de), a
+        inc     de
+        ret
+
+; ---- ground band: the 3rd colour bit (bit3 plane, 1 bit per pixel) ----
+; .fillc - fill byte of colour A, by the band of the glyph
+.fillc: and     7
+        ld      e, a
+        ld      a, (fg_low)
+        or      a
+        ld      a, e
+        jp      z, .fill
+        ld      d, 0
+        ld      hl, low_map
+        add     hl, de
+        ld      a, (hl)
+        add     a, a
+        jp      .fill
+
+; .b3set - per glyph: colour bits, byte column, shift, byte count and the
+; covered-pixel bytes (8 * hs ones after x & 7 zeros)
+.b3set: ld      a, (gl_fg)
+        rrca
+        sbc     a, a
+        ld      (b3_f), a
+        ld      a, (gl_bg)
+        rrca
+        sbc     a, a
+        ld      (b3_b), a
+        ld      a, (gl_x)
+        sub     4
+        ld      b, a
+        rrca
+        rrca
+        rrca
+        and     $1F
+        ld      (b3_x), a
+        ld      a, b
+        and     7
+        ld      (b3_sh), a
+        ld      b, a
+        ld      a, (gl_hs)
+        ld      c, a
+        add     a, a
+        add     a, a
+        add     a, a
+        add     a, b
+        add     a, 7
+        rrca
+        rrca
+        rrca
+        and     $1F
+        ld      (b3_n), a
+        ld      hl, b3_c
+        ld      e, 5
+.b3c0:  ld      (hl), 0
+        inc     hl
+        dec     e
+        jr      nz, .b3c0
+        ld      hl, b3_c
+.b3c1:  ld      (hl), $FF
+        inc     hl
+        dec     c
+        jr      nz, .b3c1
+        ld      hl, b3_c
+        ; fall through: shift (HL) 5 bytes right by B bits
+
+; .shr5 - shift the 5 bytes at HL right by B bits
+.shr5:  ld      a, b
+        or      a
+        ret     z
+.s5:    push    hl
+        srl     (hl)
+        inc     hl
+        rr      (hl)
+        inc     hl
+        rr      (hl)
+        inc     hl
+        rr      (hl)
+        inc     hl
+        rr      (hl)
+        pop     hl
+        djnz    .s5
+        ret
+
+; .b3row1 - scale 1 glyph row C (kept) -> bit3 (value, mask) pairs
+.b3row1:
+        push    bc
+        ld      h, c
+        ld      l, 0
+        ld      a, (b3_sh)
+        or      a
+        jr      z, .r1s
+        ld      b, a
+.r1l:   srl     h
+        rr      l
+        djnz    .r1l
+.r1s:   ld      a, h
+        ld      (b3_g), a
+        ld      a, l
+        ld      (b3_g + 1), a
+        pop     bc
+        jr      .b3mk
+
+; .b3rows - scaled row: fg_gb is shifted by x & 3, the plane needs x & 7
+.b3rows:
+        ld      hl, fg_gb
+        ld      de, b3_g
+        ld      bc, 5
+        ldir
+        ld      a, (b3_sh)
+        and     4
+        jr      z, .b3mk
+        ld      hl, b3_g
+        xor     a
+        rrd
+        inc     hl
+        rrd
+        inc     hl
+        rrd
+        inc     hl
+        rrd
+        inc     hl
+        rrd
+        ; fall through
+
+; .b3mk - b3_g (glyph pixels) -> b3_buf pairs: value = fg bit on glyph
+; pixels, bg bit elsewhere; mask = glyph pixels (keep bg) or covered pixels
+.b3mk:  push    bc
+        ld      a, (b3_b)
+        ld      b, a
+        ld      a, (b3_f)
+        xor     b
+        ld      c, a
+        ld      hl, b3_g
+        ld      de, b3_buf
+        ld      a, (b3_n)
+        ld      (b3_cnt), a
+.mk:    ld      a, (hl)
+        and     c
+        xor     b
+        ld      (de), a                 ; value
+        inc     de
+        ld      a, (gl_pres)
+        or      a
+        ld      a, (hl)
+        jp      m, .mkk
+        set     3, l
+        ld      a, (hl)                 ; b3_c (b3_g + 8)
+        res     3, l
+.mkk:   ld      (de), a                 ; mask
+        inc     de
+        inc     hl
+        ld      a, (b3_cnt)
+        dec     a
+        ld      (b3_cnt), a
+        jr      nz, .mk
+        pop     bc
+        ret
+
+; .b3line - write the pairs to the bit3 plane line A (arcade y < 32)
+.b3line:
+        ld      c, a
+        and     7
+        rrca
+        rrca
+        rrca
+        ld      hl, b3_x
+        or      (hl)
+        ld      e, a
+        ld      a, c
+        rrca
+        rrca
+        rrca
+        and     3
+        add     a, BIT3PLANE >> 8
+        ld      d, a                    ; DE = first plane byte
+        ld      hl, b3_buf
+        ld      a, (b3_n)
+        ld      c, a
+.bl:    ld      a, (de)
+        ld      b, a
+        xor     (hl)
+        inc     hl
+        and     (hl)
+        inc     hl
+        xor     b
+        ld      (de), a
+        inc     e
+        dec     c
+        jr      nz, .bl
+        ret
+
+; A = A >> 4
+.hinib: rrca
+        rrca
+        rrca
+        rrca
+        and     $0F
+        ret
+
+; clear the 5-byte row buffer fg_gb
+.gbclr: ld      hl, fg_gb
+        xor     a
+        ld      (hl), a
+        inc     hl
+        ld      (hl), a
+        inc     hl
+        ld      (hl), a
+        inc     hl
+        ld      (hl), a
+        inc     hl
+        ld      (hl), a
+        ret
+
+; shift fg_gb right by x & 3 pixels
+.shr:   ld      a, (fg_sh)
+        or      a
+        ret     z
+        ld      b, a
+.sh1:   ld      hl, fg_gb
+        srl     (hl)
+        inc     hl
+        rr      (hl)
+        inc     hl
+        rr      (hl)
+        inc     hl
+        rr      (hl)
+        inc     hl
+        rr      (hl)
+        djnz    .sh1
+        ret
+
+; store the byte of 4 pixels: D = glyph pixel nibble, E = covered nibble
+; (pixel 0 = bit 3); keeps A (the pixel being repeated)
+.flush: ex      af, af'
+        ld      a, d
+        rlca
+        rlca
+        rlca
+        rlca
+        or      d
+        ld      d, a                    ; glyph pixel mask, both nibbles
+        ld      a, (gl_pres)
+        or      a
+        jp      p, .paint
+        ld      a, (fg_fgb)             ; keep the background:
+        ld      (hl), a                 ;   value = fg, mask = glyph pixels
+        inc     hl
+        ld      (hl), d
+        jr      .fl2
+.paint: ld      a, (fg_fgb)             ; paint the background too:
+        push    bc
+        ld      b, a
+        ld      a, (fg_bgb)
+        ld      c, a
+        xor     b
+        and     d
+        xor     c                       ;   value = fg on glyph pixels, else bg
+        pop     bc
+        ld      (hl), a
+        inc     hl
+        ld      a, e
+        rlca
+        rlca
+        rlca
+        rlca
+        or      e
+        ld      (hl), a                 ;   mask = covered pixels
+.fl2:   inc     hl
+        ld      de, 0
+        ld      b, d
+        ex      af, af'
+        ret
+
+; A = arcade colour -> fill byte of its sky slot
+.fill:  and     6
+        ld      c, 0
+        bit     1, a
+        jr      z, .f1
+        ld      c, $F0
+.f1:    bit     2, a
+        jr      z, .f2
+        ld      a, c
+        or      $0F
+        ret
+.f2:    ld      a, c
+        ret
+
+fg_top:         db 0
+fg_line:        db 0
+fg_col:         db 0
+fg_sh:          db 0
+fg_fgb:         db 0
+fg_bgb:         db 0
+fg_src:         dw 0
+fg_nb:          db 0
+fg_v:           dw 0
+fg_e:           dw 0
+fg_buf:         ds 24                   ; up to 3 + 32 pixels -> 9 bytes
+fg_gb:          ds 5                    ; scaled row, 40 pixels
+fg_low:         db 0                    ; 1: glyph in the ground band
+b3_f:           db 0                    ; $FF if the fg colour has bit 0
+b3_b:           db 0                    ; $FF if the bg colour has bit 0
+b3_x:           db 0                    ; plane byte column (x >> 3)
+b3_sh:          db 0                    ; x & 7
+b3_n:           db 0                    ; plane bytes per line
+b3_cnt:         db 0
+b3_buf:         ds 10                   ; (value, mask) pairs
+        align   16
+b3_g:           ds 8                    ; glyph pixels of the row
+b3_c:           ds 5                    ; covered pixels (b3_g + 8)
+fg_code:        ds 9 * 7 + 1            ; the compiled row (see .compile)
+; glyph scaling: a nibble (MSB = left pixel) with every pixel repeated
+; 2, 3 or 4 times; words are stored high byte first (left pixels first)
+        align   64
+scale4_tbl:     db      $00,$00,$00,$0F,$00,$F0,$00,$FF,$0F,$00,$0F,$0F,$0F,$F0,$0F,$FF,$F0,$00,$F0,$0F,$F0,$F0,$F0,$FF,$FF,$00,$FF,$0F,$FF,$F0,$FF,$FF
+scale3a_tbl:    db      $00,$00,$00,$70,$03,$80,$03,$F0,$1C,$00,$1C,$70,$1F,$80,$1F,$F0,$E0,$00,$E0,$70,$E3,$80,$E3,$F0,$FC,$00,$FC,$70,$FF,$80,$FF,$F0     ; << 4
+        align   64
+scale3b_tbl:    db      $00,$00,$00,$07,$00,$38,$00,$3F,$01,$C0,$01,$C7,$01,$F8,$01,$FF,$0E,$00,$0E,$07,$0E,$38,$0E,$3F,$0F,$C0,$0F,$C7,$0F,$F8,$0F,$FF
+scale2_tbl:     db      $00,$03,$0C,$0F,$30,$33,$3C,$3F,$C0,$C3,$CC,$CF,$F0,$F3,$FC,$FF
+fg_extn:        ds      12                      ; covered-pixel masks of a row
+        align   16
+dup_tbl:        db      $00,$11,$22,$33,$44,$55,$66,$77,$88,$99,$AA,$BB,$CC,$DD,$EE,$FF
+
+
+; DrawGlyphSlow - pixel by pixel through PlotA (ground band, clipping)
+DrawGlyphSlow:
+        ld      a, (gl_y)
+        add     a, 4
+        ld      c, a                    ; current line (top)
+        ld      hl, (gl_ptr)
+        ld      de, 7
+        add     hl, de                  ; top row byte
+        ld      a, 8
+        ld      (gl_rows), a
+.byte:  ld      a, (gl_vs)
+        ld      (gl_vc), a
+.line:  ld      a, (gl_x)
+        sub     4
+        ld      b, a
+        ld      a, (hl)
+        push    hl
+        ld      (gl_bits), a
+        ld      a, 8
+        ld      (gl_bc), a
+.bit:   ld      a, (gl_bits)
+        add     a, a
+        ld      (gl_bits), a
+        ld      a, (gl_hs)
+        ld      (gl_hc), a
+        jr      c, .fg
+        ld      a, (gl_pres)
+        or      a
+        jp      m, .skip
+        ld      a, (gl_bg)
+        jr      .draw
+.fg:    ld      a, (gl_fg)
+.draw:  ld      (gl_cur), a
+.dpx:   ld      a, (gl_cur)
+        call    PlotA
+        inc     b
+        ld      a, (gl_hc)
+        dec     a
+        ld      (gl_hc), a
+        jr      nz, .dpx
+        jr      .nbit
+.skip:  ld      a, (gl_hs)
+        add     a, b
+        ld      b, a
+.nbit:  ld      a, (gl_bc)
+        dec     a
+        ld      (gl_bc), a
+        jr      nz, .bit
+        pop     hl
+        dec     c                       ; next line down
+        ld      a, (gl_vc)
+        dec     a
+        ld      (gl_vc), a
+        jr      nz, .line
+        dec     hl                      ; next glyph byte (lower row)
+        ld      a, (gl_rows)
+        dec     a
+        ld      (gl_rows), a
+        jr      nz, .byte
+        ret
+
+; GlyphForChar - A = ASCII char -> HL = glyph pointer (unknown -> space)
+GlyphForChar:
+        and     $7F
+        sub     FONT_FIRST_CHAR
+        jr      c, .sp
+        cp      $5B - FONT_FIRST_CHAR
+        jr      c, .ok
+.sp:    xor     a
+.ok:    ld      l, a
+        ld      h, 0
+        add     hl, hl
+        add     hl, hl
+        add     hl, hl
+        ld      de, FONT_BASE
+        add     hl, de
+        ret
+
+; GlyphForIdx - arcade DrawLetterByIdx index (1..26 letters, $1c.. symbols)
+GlyphForIdx:
+        cp      $1b
+        jr      nc, .sym
+        add     a, $40                  ; 1 -> 'A'
+        jr      GlyphForChar
+.sym:   sub     $1c
+        ld      l, a
+        ld      h, 0
+        add     hl, hl
+        add     hl, hl
+        add     hl, hl
+        ld      de, sym_glyphs
+        add     hl, de
+        ret
+
+; DrawLetterByIdx - A = glyph index, B = x centre, C = y centre, colour in
+; gl_fg; background preserved, 1x1 scale.
+DrawLetterByIdx:
+        push    bc
+        call    GlyphForIdx
+        pop     bc
+DrawGlyphAt:                            ; HL = glyph, B/C = centre, preserve bg
+        ld      (gl_ptr), hl
+        ld      a, b
+        ld      (gl_x), a
+        ld      a, c
+        ld      (gl_y), a
+        ld      a, $ff
+        ld      (gl_pres), a
+        ld      a, 1
+        ld      (gl_hs), a
+        ld      (gl_vs), a
+        jp      DrawGlyph
+
+; Symbol glyphs ($1c..$22), arcade byte order (byte 0 = bottom row)
+sym_glyphs:
+        db      $18,$3c,$7e,$ff,$ff,$bd,$3c,$3c ; $1c down arrow
+city_glyphs:
+        db      $7f,$ff,$7f,$7e,$34,$30,$20,$00 ; $1d city left  (far colour)
+        db      $7c,$37,$25,$00,$00,$00,$00,$00 ; $1e city left  (near colour)
+        db      $fe,$ff,$fe,$fe,$fa,$50,$10,$10 ; $1f city right (far colour)
+        db      $3e,$6c,$c8,$c0,$80,$00,$00,$00 ; $20 city right (near colour)
+        db      $1c,$38,$7f,$ff,$ff,$7f,$38,$1c ; $21 left arrow
+        db      $38,$1c,$fe,$ff,$ff,$fe,$1c,$38 ; $22 right arrow
+
+gl_x:           db 0
+gl_y:           db 0
+gl_ptr:         dw 0
+gl_fg:          db 7
+gl_bg:          db 0
+gl_pres:        db 0
+gl_hs:          db 1
+gl_vs:          db 1
+gl_rows:        db 0
+gl_vc:          db 0
+gl_hc:          db 0
+gl_bc:          db 0
+gl_bits:        db 0
+gl_cur:         db 0
+
+;-----------------------------------------------------------------------------
+; Octagon explosion drawing (arcade DrawExplosion / DrawOctagon)
+;   ex_x, ex_y : centre      ex_r0 : start radius     ex_r1 : end radius
+;-----------------------------------------------------------------------------
+DrawExplosion:
+        ld      a, (ex_r0)
+        ld      b, a
+        ld      a, (ex_r1)
+        cp      b
+        ret     z
+        jr      nc, .expand
+        xor     a                       ; shrinking: colour 0
+        ld      (ex_col), a
+.sl:    call    DrawOctagon
+        ld      a, (ex_r0)
+        ld      b, a
+        dec     a
+        ld      (ex_r0), a
+        ld      a, (ex_r1)
+        cp      b
+        jr      nz, .sl
+        ret
+.expand:
+        ld      a, 4                    ; colour 4 (cycles)
+        ld      (ex_col), a
+        ; The arcade redraws the start ring, which is already on screen from
+        ; the previous step; skip it (except for the very first ring).
+        ld      a, b
+        or      a
+        jr      z, .el
+        inc     a
+        ld      (ex_r0), a
+.el:    call    DrawOctagon
+        ld      a, (ex_r0)
+        ld      b, a
+        inc     a
+        ld      (ex_r0), a
+        ld      a, (ex_r1)
+        ld      c, a
+        ld      a, b
+        cp      c
+        jr      c, .el
+        ret
+
+DrawOctagon:
+        ; The arcade's octagon: for dy = 0, 1, ... while dx >= dy, with
+        ; dx = r - (3*dy)/8, the pixels (x +- dx, y +- dy) and (x +- dy, y +- dx)
+        ; in colour ex_col, keeping the 3rd colour bit (PlotK). Whole octagon
+        ; above the split (rows y-r .. y+r in 26..238): OctSky. Else OctGen,
+        ; which picks the band row by row like PlotK does (rows that wrap past
+        ; 0 or 255 land where PlotK puts them).
+        ld      a, (ex_col)
+        and     6
+        ld      d, a                    ; D = colour & 6
+        rrca
+        add     a, TB_OR0 >> 8
+        ld      e, a                    ; E = sky slot page
+        ld      a, (ex_r0)
+        ld      b, a                    ; B = r
+        ld      a, (ex_y)
+        ld      c, a                    ; C = y
+        add     a, b
+        jp      c, OctGen
+        cp      239
+        jp      nc, OctGen
+        ld      a, c
+        sub     b
+        jp      c, OctGen
+        cp      SPLIT_ARCY
+        jp      c, OctGen
+
+; OctSky - B = r, C = y, E = slot page. IXL = dx, IXH = dy. Each half step
+; takes two columns x +- P on the rows y +- Q: IY = row y + Q, DE = 128 * Q
+; (row y - Q is that much further on), B / C = KEEP / OR bits of the column.
+OctSky:
+        ld      a, c
+        ld      (.y1 + 1), a
+        ld      (.y2 + 1), a
+        ld      a, (ex_x)
+        ld      (.x1a + 1), a
+        ld      (.x1b + 1), a
+        ld      (.x2a + 1), a
+        ld      (.x2b + 1), a
+        ld      a, e
+        ld      (.p0a + 1), a
+        ld      (.p0b + 1), a
+        ld      (.p1a + 1), a
+        ld      (.p1b + 1), a
+        ld      (.p2a + 1), a
+        ld      (.p2b + 1), a
+        ld      a, b
+        ld      (.r + 1), a
+        push    ix
+        push    iy
+        ld      ixl, b                  ; dx = r
+        ld      ixh, 0                  ; dy = 0
+        ; ---- dy = 0: (x +- r, y) and (x, y +- r), each once (the loop
+        ; would draw all four twice)
+        ld      l, c
+        ld      h, TB_ROWLO >> 8
+        ld      e, (hl)
+        inc     h
+        ld      d, (hl)                 ; DE = row y
+        ld      a, (ex_x)
+        add     a, b
+        call    .px                     ; (x + r, y)
+        ld      a, (ex_x)
+        sub     ixl
+        call    .px                     ; (x - r, y)
+        ld      a, (.y1 + 1)
+        add     a, ixl
+        ld      l, a
+        ld      h, TB_ROWLO >> 8
+        ld      a, (hl)
+        ld      iyl, a
+        inc     h
+        ld      a, (hl)
+        ld      iyh, a                  ; IY = row y + r
+        ld      a, ixl
+        rrca
+        ld      d, a
+        and     $80
+        ld      e, a
+        xor     d
+        ld      d, a                    ; DE = 128 * r
+        ld      a, (ex_x)
+        ld      l, a                    ; column x
+        ld      h, TB_KEEP >> 8
+        ld      b, (hl)
+.p0b:   ld      h, 0                    ; (patched: slot OR page)
+        ld      c, (hl)
+        ld      h, TB_XBYTE >> 8
+        ld      a, (hl)
+        or      iyl
+        ld      l, a
+        ld      a, iyh
+        ld      h, a
+        ld      a, (hl)
+        and     b
+        or      c
+        ld      (hl), a
+        add     hl, de
+        ld      a, (hl)
+        and     b
+        or      c
+        ld      (hl), a
+        jp      .next
+; .px - pixel (A, row DE)
+.px:    ld      l, a
+        ld      h, TB_XBYTE >> 8
+        ld      a, (hl)
+        or      e
+        ld      c, a
+        ld      b, d                    ; BC = byte address
+        inc     h                       ; KEEP
+        ld      a, (bc)
+        and     (hl)
+.p0a:   ld      h, 0                    ; (patched: slot OR page)
+        or      (hl)
+        ld      (bc), a
+        ret
+.step:  ; ---- rows y +- dy, columns x +- dx
+.y1:    ld      a, 0                    ; (patched: y)
+        add     a, ixh
+        ld      l, a
+        ld      h, TB_ROWLO >> 8
+        ld      a, (hl)
+        ld      iyl, a
+        inc     h
+        ld      a, (hl)
+        ld      iyh, a                  ; IY = row y + dy
+        ld      a, ixh
+        rrca
+        ld      d, a
+        and     $80
+        ld      e, a
+        xor     d
+        ld      d, a                    ; DE = 128 * dy
+.x1a:   ld      a, 0                    ; (patched: x)
+        add     a, ixl
+        ld      l, a                    ; column x + dx
+        ld      h, TB_KEEP >> 8
+        ld      b, (hl)
+.p1a:   ld      h, 0                    ; (patched: slot OR page)
+        ld      c, (hl)
+        ld      h, TB_XBYTE >> 8
+        ld      a, (hl)
+        or      iyl
+        ld      l, a
+        ld      a, iyh
+        ld      h, a
+        ld      a, (hl)
+        and     b
+        or      c
+        ld      (hl), a
+        add     hl, de
+        ld      a, (hl)
+        and     b
+        or      c
+        ld      (hl), a
+.x1b:   ld      a, 0                    ; (patched: x)
+        sub     ixl
+        ld      l, a                    ; column x - dx
+        ld      h, TB_KEEP >> 8
+        ld      b, (hl)
+.p1b:   ld      h, 0
+        ld      c, (hl)
+        ld      h, TB_XBYTE >> 8
+        ld      a, (hl)
+        or      iyl
+        ld      l, a
+        ld      a, iyh
+        ld      h, a
+        ld      a, (hl)
+        and     b
+        or      c
+        ld      (hl), a
+        add     hl, de
+        ld      a, (hl)
+        and     b
+        or      c
+        ld      (hl), a
+        ; ---- rows y +- dx, columns x +- dy
+.y2:    ld      a, 0                    ; (patched: y)
+        add     a, ixl
+        ld      l, a
+        ld      h, TB_ROWLO >> 8
+        ld      a, (hl)
+        ld      iyl, a
+        inc     h
+        ld      a, (hl)
+        ld      iyh, a                  ; IY = row y + dx
+        ld      a, ixl
+        rrca
+        ld      d, a
+        and     $80
+        ld      e, a
+        xor     d
+        ld      d, a                    ; DE = 128 * dx
+.x2a:   ld      a, 0
+        add     a, ixh
+        ld      l, a                    ; column x + dy
+        ld      h, TB_KEEP >> 8
+        ld      b, (hl)
+.p2a:   ld      h, 0
+        ld      c, (hl)
+        ld      h, TB_XBYTE >> 8
+        ld      a, (hl)
+        or      iyl
+        ld      l, a
+        ld      a, iyh
+        ld      h, a
+        ld      a, (hl)
+        and     b
+        or      c
+        ld      (hl), a
+        add     hl, de
+        ld      a, (hl)
+        and     b
+        or      c
+        ld      (hl), a
+.x2b:   ld      a, 0
+        sub     ixh
+        ld      l, a                    ; column x - dy
+        ld      h, TB_KEEP >> 8
+        ld      b, (hl)
+.p2b:   ld      h, 0
+        ld      c, (hl)
+        ld      h, TB_XBYTE >> 8
+        ld      a, (hl)
+        or      iyl
+        ld      l, a
+        ld      a, iyh
+        ld      h, a
+        ld      a, (hl)
+        and     b
+        or      c
+        ld      (hl), a
+        add     hl, de
+        ld      a, (hl)
+        and     b
+        or      c
+        ld      (hl), a
+        ; dy = dy + 1 ; dx = r - (dy*3)/8
+.next:  ld      a, ixh
+        inc     a
+        ld      ixh, a
+        ld      b, a
+        srl     a
+        add     a, b
+        rra
+        srl     a                       ; (3*dy/2)/4 with carry like the 6502
+        ld      b, a
+.r:     ld      a, 0                    ; (patched: r)
+        sub     b
+        ld      ixl, a
+        cp      ixh
+        jp      nc, .step
+        pop     iy
+        pop     ix
+        ret
+
+; OctGen - any other octagon (B = r, D = colour & 6, E = sky slot page):
+; four pixels at a time through OctQuad, rows through OctRow.
+OctGen:
+        ld      a, e
+        ld      (OctRow.pg1 + 1), a
+        ld      (OctRow.pg2 + 1), a
+        ld      hl, OctRowZ             ; colour 0: ground slot from the 3rd bit
+        ld      a, d
+        or      a
+        jr      z, .low
+        ld      hl, low_map             ; else the same for both 3rd-bit values
+        ld      e, d
+        ld      d, 0
+        add     hl, de
+        ld      a, (hl)
+        add     a, TB_OR0 >> 8
+        ld      (OctRowLow.pg1 + 1), a
+        ld      (OctRowLow.pg2 + 1), a
+        ld      hl, OctRowLow
+.low:   ld      (OctRow.low + 1), hl
+        ld      a, b
+        ld      (.r + 1), a
+        push    ix
+        ld      c, b                    ; C = dx
+        ld      b, 0                    ; B = dy
+.loop:  push    bc
+        call    OctQuad                 ; rows y +- dy, columns x +- dx
+        pop     bc
+        push    bc
+        ld      a, b
+        ld      b, c
+        ld      c, a
+        call    OctQuad                 ; rows y +- dx, columns x +- dy
+        pop     bc
+        inc     b
+        ld      a, b
+        srl     a
+        add     a, b
+        rra
+        srl     a
+        ld      c, a
+.r:     ld      a, 0                    ; (patched: r)
+        sub     c
+        ld      c, a
+        cp      b
+        jr      nc, .loop
+        pop     ix
+        ret
+
+; OctQuad - pixels (x +- C, y +- B), a row at a time. Destroys IX.
+OctQuad:
+        ld      a, (ex_x)
+        ld      e, a
+        add     a, c
+        ld      ixl, a                  ; x + C
+        ld      a, e
+        sub     c
+        ld      ixh, a                  ; x - C
+        ld      a, (ex_y)
+        ld      c, a
+        add     a, b
+        push    bc
+        call    OctRow                  ; y + B
+        pop     bc
+        ld      a, c
+        sub     b                       ; y - B
+; OctRow - pixels (IXL, A) and (IXH, A): sky slot from row SPLIT_ARCY up
+; (and for rows past 238, which the row table puts on the top line)
+OctRow:
+        cp      SPLIT_ARCY
+.low:   jp      c, OctRowLow            ; (patched: OctRowLow / OctRowZ)
+        ld      l, a
+        ld      h, TB_ROWLO >> 8
+        ld      e, (hl)
+        inc     h
+        ld      d, (hl)                 ; DE = row base
+        ld      a, ixl
+        ld      l, a
+        ld      h, TB_XBYTE >> 8
+        ld      a, (hl)
+        add     a, e
+        ld      c, a
+        ld      b, d
+        inc     h                       ; KEEP
+        ld      a, (bc)
+        and     (hl)
+.pg1:   ld      h, TB_OR2 >> 8          ; (patched: slot OR page)
+        or      (hl)
+        ld      (bc), a
+        ld      a, ixh
+        ld      l, a
+        ld      h, TB_XBYTE >> 8
+        ld      a, (hl)
+        add     a, e
+        ld      c, a
+        inc     h
+        ld      a, (bc)
+        and     (hl)
+.pg2:   ld      h, TB_OR2 >> 8
+        or      (hl)
+        ld      (bc), a
+        ret
+
+; OctRowLow - OctRow for a row below the split, colour & 6 <> 0 (slot page
+; from low_map)
+OctRowLow:
+        ld      l, a
+        ld      h, TB_ROWLO >> 8
+        ld      e, (hl)
+        inc     h
+        ld      d, (hl)
+        ld      a, ixl
+        ld      l, a
+        ld      h, TB_XBYTE >> 8
+        ld      a, (hl)
+        add     a, e
+        ld      c, a
+        ld      b, d
+        inc     h
+        ld      a, (bc)
+        and     (hl)
+.pg1:   ld      h, TB_OR2 >> 8          ; (patched: slot OR page)
+        or      (hl)
+        ld      (bc), a
+        ld      a, ixh
+        ld      l, a
+        ld      h, TB_XBYTE >> 8
+        ld      a, (hl)
+        add     a, e
+        ld      c, a
+        inc     h
+        ld      a, (bc)
+        and     (hl)
+.pg2:   ld      h, TB_OR2 >> 8
+        or      (hl)
+        ld      (bc), a
+        ret
+
+; OctRowZ - OctRow for a row below the split in colour 0: slot 1 where the
+; pixel's 3rd colour bit is set (low_map[1]), else slot 0
+OctRowZ:
+        ld      c, a
+        ld      l, a
+        ld      h, TB_ROWLO >> 8
+        ld      e, (hl)
+        inc     h
+        ld      d, (hl)                 ; DE = row base
+        ld      a, c
+        and     7
+        rrca
+        rrca
+        rrca
+        ld      (.lo + 1), a            ; (y & 7) << 5
+        ld      a, c
+        rrca
+        rrca
+        rrca
+        and     3
+        add     a, BIT3PLANE >> 8
+        ld      (.hi + 1), a            ; 3rd-bit plane page of the row
+        ld      a, ixl
+        call    .px
+        ld      a, ixh
+.px:    ld      l, a                    ; L = x
+        ld      h, TB_B3X >> 8
+        ld      a, (hl)
+.lo:    or      0                       ; (patched)
+        ld      c, a
+        inc     h                       ; TB_B3M
+        ld      b, (hl)
+        ld      a, l
+        ld      l, c
+.hi:    ld      h, 0                    ; (patched)
+        ld      c, a                    ; C = x
+        ld      a, (hl)
+        and     b                       ; Z: 3rd bit clear -> slot 0
+        ld      l, c
+        ld      h, TB_XBYTE >> 8
+        ld      a, (hl)
+        ld      b, d
+        jr      z, .s0
+        add     a, e
+        ld      c, a                    ; BC = byte address
+        inc     h                       ; KEEP
+        ld      a, (bc)
+        and     (hl)
+        inc     h
+        inc     h                       ; OR1
+        or      (hl)
+        ld      (bc), a
+        ret
+.s0:    add     a, e
+        ld      c, a
+        inc     h
+        ld      a, (bc)
+        and     (hl)
+        ld      (bc), a
+        ret
+
+ex_x:           db 0
+ex_y:           db 0
+ex_r0:          db 0
+ex_r1:          db 0
+ex_col:         db 0

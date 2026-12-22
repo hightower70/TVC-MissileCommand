@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project type="sjasmplus-tvc" target="tvc-cpu" main="main.asm" mode="filelist" output="cas">
+  <Folders>
+    <Folder>src</Folder>
+  </Folders>
+  <Files>
+    <File>src\definitions.a80</File>
+    <File>src\main.asm</File>
+    <File>src\gfx.a80</File>
+    <File>src\irq.a80</File>
+    <File>src\game.a80</File>
+    <File>src\screens.a80</File>
+    <File>src\sound.a80</File>
+    <File>src\mouse.a80</File>
+    <File>src\font.a80</File>
+    <File>src\_epilogue.a80</File>
+  </Files>
+  <IncludeDirs />
+  <PreBuild />
+  <PostBuild />
+  <Settings />
+</Project>

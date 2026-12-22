@@ -1,0 +1,826 @@
+;=============================================================================
+; sound.a80 - sound effects
+;
+; The arcade drives 4 POKEY channels (8 registers: AUDF1, AUDC1 ... AUDF4,
+; AUDC4) from a table of value streams, updated by its ~240 Hz interrupt
+; (UpdateAudio $7A37).  That engine is translated here unchanged and run
+; 24 ticks per 5 frames (= 240 per second) from the 50 Hz frame interrupt.
+;
+; The TVC has one channel, so every frame one POKEY channel is chosen by
+; priority (game over > "can't fire" > explosion / ABM launch / "silo low",
+; the newest first > bonus / wave start > flier and smart-bomb engine) and
+; played:
+;   - pure tone (AUDC distortion %1x1): TVC tone generator, same pitch
+;   - noise (any other distortion): tone gate off, the volume bits of port
+;     $06 are used as a DAC and get a random 0 / volume level at the POKEY
+;     noise sample rate.  The samples are written by the raster interrupt,
+;     which is re-armed every k character rows (k = 2..40, 4 pixel lines =
+;     256 us each), see NzISR and GapISR in irq.a80.
+; The arcade mixes two channels for most effects, so the volume is doubled.
+;=============================================================================
+
+SND_TICKS_PER_5 equ 24                  ; 240 Hz / 50 Hz = 24 / 5
+NZ_K_MIN        equ 2                   ; fastest noise: every 2nd row, 1953 Hz
+NZ_K_MAX        equ 40
+
+;-----------------------------------------------------------------------------
+; InitSound - silence; take the video-mode bits of port $06 from the OS copy
+;-----------------------------------------------------------------------------
+InitSound:
+        ld      a, ($0B13)
+        and     $C3                     ; keep video mode and printer bits
+        ld      (snd_p06), a
+        ld      (nz_off), a
+        ld      (nz_on), a
+        call    NzLevels
+        out     ($06), a
+        xor     a
+        out     ($05), a                ; tone off, no sound interrupt
+        ld      (engine_sfx_flags), a
+        ld      (snd_tick_acc), a
+        ; fall through
+
+;-----------------------------------------------------------------------------
+; InitPokey - silence all channels (arcade $7B0C)
+;-----------------------------------------------------------------------------
+InitPokey:
+        push    hl
+        push    bc
+        ld      hl, audio_indices
+        ld      b, 8 + 8 + 4            ; audio_indices, audio_values, chan_key
+        xor     a
+.clr:   ld      (hl), a
+        inc     hl
+        djnz    .clr
+        ld      (hold_any), a           ; nothing held
+        ld      (hold_values + 1), a
+        ld      (hold_values + 3), a
+        ld      (hold_values + 5), a
+        ld      (hold_values + 7), a
+        pop     bc
+        pop     hl
+        ret
+
+;-----------------------------------------------------------------------------
+; StartSfx - A = sound effect bit ($01..$80).  Silent in attract mode.
+; (arcade $79EC; registers preserved)
+;-----------------------------------------------------------------------------
+StartSfx:
+        ld      (last_sfx), a
+        push    af
+        ld      a, (play_mode_flag)
+        or      a
+        jr      z, .quiet
+        pop     af
+        push    af
+        push    bc
+        push    de
+        push    hl
+        di                              ; the frame interrupt reads these
+        ld      (last_sound_started), a
+        ; bit number (7 = $80 ... 0 = $01 or $00)
+        ld      c, 7
+.bit:   add     a, a
+        jr      c, .got
+        dec     c
+        jr      nz, .bit
+.got:   ld      d, 0
+        ; priority class of the effect
+        ld      e, c
+        ld      hl, sfx_class
+        add     hl, de
+        ld      a, (hl)
+        ld      (.cls + 1), a
+        ld      hl, sfx_indices
+        ld      e, c
+        sla     e
+        sla     e
+        sla     e
+        add     hl, de
+        ld      de, audio_indices
+        ld      b, 8
+.cp:    ld      a, (hl)
+        or      a
+        jr      z, .skip
+        ld      (de), a
+        push    hl
+        ld      hl, audio_dur_ctr - audio_indices
+        add     hl, de
+        ld      (hl), 1
+        ld      a, audio_rep_ctr - audio_dur_ctr
+        add     a, l
+        ld      l, a
+        jr      nc, .nc
+        inc     h
+.nc:    ld      (hl), 1
+        pop     hl
+.skip:  inc     hl
+        inc     de
+        djnz    .cp
+        ; channel keys: channel n is used if stream 2n or 2n+1 is set
+        ld      hl, sfx_indices
+        ld      e, c
+        ld      d, 0
+        sla     e
+        sla     e
+        sla     e
+        add     hl, de
+.cls:   ld      c, 0                    ; (patched) class * 2
+        ; demote the current newest of this class
+        push    hl
+        ld      hl, chan_key
+        ld      b, 4
+        ld      a, c
+        inc     a
+.dm:    cp      (hl)
+        jr      nz, .dn
+        dec     (hl)
+.dn:    inc     hl
+        djnz    .dm
+        pop     hl
+        ld      de, chan_key
+        ld      b, 4
+.ck:    ld      a, (hl)
+        inc     hl
+        or      (hl)
+        inc     hl
+        jr      z, .cn
+        ld      a, c
+        inc     a                       ; newest of its class
+        ld      (de), a
+.cn:    inc     de
+        djnz    .ck
+        ei
+        pop     hl
+        pop     de
+        pop     bc
+.quiet: pop     af
+        ret
+
+;-----------------------------------------------------------------------------
+; Engine sounds (arcade $7AD1 - $7B0B)
+;-----------------------------------------------------------------------------
+EnableBombSound:
+        push    af
+        ld      a, $30
+        ld      (engine_sfx_freq), a
+        ld      a, (engine_sfx_flags)
+        or      $80
+        ld      (engine_sfx_flags), a
+        pop     af
+        ret
+
+EnableFlierSound:
+        push    af
+        ld      a, (engine_sfx_flags)
+        or      $40
+        ld      (engine_sfx_flags), a
+        jp      m, .ret                 ; bomb sound has precedence
+        ld      a, $70
+        ld      (engine_sfx_freq), a
+.ret:   pop     af
+        ret
+
+DisableBombSound:
+        push    af
+        ld      a, (num_live_bombs)
+        or      a
+        jr      nz, .ret
+        ld      a, (engine_sfx_flags)
+        and     $7F
+        ld      (engine_sfx_flags), a
+        bit     6, a
+        jr      z, .nofl
+        pop     af
+        jr      EnableFlierSound
+.nofl:  pop     af
+        jr      DisableFlierSound
+.ret:   pop     af
+        ret
+
+DisableFlierSound:
+        push    af
+        ld      a, (engine_sfx_flags)
+        and     $BF
+        ld      (engine_sfx_flags), a
+        ld      a, (num_live_bombs)
+        or      a
+        jr      nz, .ret
+        ld      (engine_sfx_flags), a
+        ld      (audio_values + 6), a   ; silence channel 4
+        ld      (audio_values + 7), a
+.ret:   pop     af
+        ret
+
+;-----------------------------------------------------------------------------
+; SoundFrame - called by the frame interrupt (50 Hz): run the arcade engine
+; for 4 or 5 ticks, then set the TVC generator.
+;
+; The generator is set once per frame, but a short sound (the bonus-points
+; blip lasts 4 ticks) can start and end within the 5 ticks of a frame.  So
+; UaChunk keeps the last audible value of a channel that goes silent
+; (hold_values), and a channel silent at the end of the frame is played
+; with that value if it was audible after the frame's first tick (the state
+; before the first tick was already played by the previous frame).
+;-----------------------------------------------------------------------------
+SoundFrame:
+        call    UpdateAudio             ; the first tick: its holds are old
+        ld      a, (hold_any)
+        or      a
+        jr      z, .nohc
+        xor     a
+        ld      (hold_any), a
+        ld      (hold_values + 1), a    ; forget the held AUDCs
+        ld      (hold_values + 3), a
+        ld      (hold_values + 5), a
+        ld      (hold_values + 7), a
+.nohc:  ld      a, (snd_tick_acc)
+        add     a, SND_TICKS_PER_5 - 5
+.tk:    cp      5
+        jr      c, .tdone
+        push    af
+        call    UpdateAudio
+        pop     af
+        sub     5
+        jr      .tk
+.tdone: ld      (snd_tick_acc), a
+        ; values to play: the channels' own, or a held one for a channel
+        ; that went silent during this frame
+        ld      hl, audio_values
+        ld      a, (hold_any)
+        or      a
+        jr      z, .vals
+        ld      de, hold_values
+        ld      b, 4
+.mg:    ld      c, (hl)                 ; AUDF
+        inc     hl
+        ld      a, (hl)                 ; AUDC
+        and     $0F
+        jr      z, .mk                  ; silent now: keep the held value
+        ld      a, c
+        ld      (de), a
+        inc     de
+        ld      a, (hl)
+        ld      (de), a
+        dec     de
+.mk:    inc     hl
+        inc     de
+        inc     de
+        djnz    .mg
+        ld      hl, hold_values
+.vals:  ld      (snd_vals), hl
+        ; fall through
+
+;-----------------------------------------------------------------------------
+; SoundOutput - pick the channel to hear and program the generator
+;-----------------------------------------------------------------------------
+SoundOutput:
+        ; engine sound sits on channel 4 when no effect uses it
+        ld      a, (audio_indices + 6)
+        or      a
+        jr      nz, .noeng
+        ld      a, (engine_sfx_flags)
+        or      a
+        jr      z, .noeng
+        ld      a, 1
+        ld      (chan_key + 3), a
+.noeng: ld      hl, (snd_vals)
+        inc     hl                      ; AUDC1
+        ld      de, chan_key
+        ld      bc, $04FF               ; B = 4 channels, C = best (none)
+        xor     a
+        ld      (.best + 1), a          ; best key so far
+.sel:   ld      a, (hl)
+        and     $0F
+        jr      z, .nxt                 ; volume 0: silent
+        ld      a, (de)
+.best:  cp      0                       ; (patched) best key
+        jr      c, .nxt
+        jr      z, .nxt                 ; ties: keep the lower channel
+        ld      (.best + 1), a
+        ld      a, 4
+        sub     b
+        ld      c, a
+.nxt:   inc     hl
+        inc     hl
+        inc     de
+        djnz    .sel
+        ld      a, c
+        inc     a
+        jp      z, .silent
+        ; HL = &AUDFn of the chosen channel
+        ld      a, c
+        add     a, a
+        ld      e, a
+        ld      d, 0
+        ld      hl, (snd_vals)
+        add     hl, de
+        ld      e, (hl)                 ; E = AUDF
+        inc     hl
+        ld      a, (hl)                 ; A = AUDC
+        ld      d, a
+        and     $0F
+        add     a, a                    ; double volume (one channel for two)
+        cp      16
+        jr      c, .vok
+        ld      a, 15
+.vok:   add     a, a
+        add     a, a                    ; volume -> bits 2..5
+        ld      b, a
+        ld      a, d
+        and     $A0
+        cp      $A0
+        jr      nz, .noise
+        ld      a, c
+        cp      2
+        jr      z, .noise               ; channel 3 runs at 1.79 MHz: never a tone here
+        ; ---- pure tone ----
+        ld      a, (snd_timer)
+        or      a
+        jp      nz, .ttone
+        ld      a, (noise_k)
+        or      a
+        call    nz, NoiseOff
+        ld      d, 0
+        ld      hl, tone_tbl
+        add     hl, de
+        add     hl, de
+        ld      a, (hl)
+        out     ($04), a
+        inc     hl
+        ld      a, (hl)
+        or      $10                     ; tone on
+        out     ($05), a
+        ld      a, (snd_p06)
+        or      b
+        out     ($06), a
+        ret
+        ; ---- noise: k rows per sample ----
+.noise: ld      a, (snd_p06)
+        or      b
+        ld      (nz_on), a
+        call    NzLevels
+        ld      a, c
+        cp      2
+        ld      a, NZ_K_MIN
+        jr      z, .kset                ; channel 3: 1.79 MHz clock, always fast
+        ld      a, e
+        add     a, 9                    ; k = (AUDF + 1 + 8) / 16, 9 bits
+        rra
+        srl     a
+        srl     a
+        srl     a
+        cp      NZ_K_MIN
+        jr      nc, .kmin
+        ld      a, NZ_K_MIN
+.kmin:  cp      NZ_K_MAX + 1
+        jr      c, .kset
+        ld      a, NZ_K_MAX
+.kset:  ld      b, a
+        ld      a, (snd_timer)
+        or      a
+        jp      nz, .tnoise
+        ld      a, (nz_kc)              ; all below depends on k only
+        cp      b
+        jr      z, .kc
+        ld      a, b
+        ld      (nz_kc), a
+        ; vertical blank: J = 17 / k timer samples after row 59 (the last
+        ; one at least a row before the next frame), then rows from
+        ; 59 + (J + 1) k - 78 in the next frame
+        ld      a, 17
+        ld      c, 0
+.dv:    sub     b
+        jr      c, .dd
+        inc     c
+        jr      .dv
+.dd:    ld      a, c
+        ld      (nz_gapJ), a
+        inc     c
+        xor     a
+.ml:    add     a, b
+        dec     c
+        jr      nz, .ml
+        sub     FRAME_ROWS - BOTTOM_ROW
+        jr      nc, .fr
+        xor     a
+.fr:    ld      (nz_first), a
+        ; noise rows before the split from nz_first, and between the split
+        ; (a row on it is skipped) and the bottom: B' for NzISR (NzSetup)
+        ld      c, 0
+.c1:    cp      SPLIT_ROW
+        jr      nc, .c1d
+        inc     c
+        add     a, b
+        jr      .c1
+.c1d:   push    af
+        ld      a, c
+        ld      (nz_c1), a
+        pop     af
+        jr      nz, .c2s
+        add     a, b                    ; on the split row: skipped
+.c2s:   push    af
+        call    NzAddr                  ; first row after the split
+        ld      (nz_a2), de
+        pop     af
+        ld      c, 0
+.c2:    cp      BOTTOM_ROW
+        jr      nc, .c2d
+        inc     c
+        add     a, b
+        jr      .c2
+.c2d:   ld      a, c
+        ld      (nz_c2), a
+        ld      a, b                    ; NzISR's row step: + k * 64
+        rrca
+        rrca
+        and     $C0
+        ld      (NzISR.lo + 1), a
+        ld      a, b
+        srl     a
+        srl     a
+        ld      (NzISR.hi + 1), a
+        ; timer period k rows: (4096 - reg) * 16 = k * 800 cycles
+        ld      hl, 4096
+        ld      de, -50
+        ld      c, b
+.pm:    add     hl, de
+        dec     c
+        jr      nz, .pm
+        ld      a, l
+        ld      (nz_p04), a
+        ld      a, h
+        or      $20                     ; tone gate off, interrupt on
+        ld      (nz_p05), a
+.kc:    di                              ; the rows after the bottom: NzISR's
+        exx                             ;   B' and DE' (NzSetup does the
+        ld      a, (nz_c1)              ;   rows after the split); GapISR
+        ld      b, a                    ;   swaps the register sets
+        ld      a, (nz_first)
+        call    NzAddr
+        exx
+        ei
+        ld      a, (noise_k)
+        or      a
+        ld      a, b
+        ld      (noise_k), a
+        ret     nz                      ; already running
+        xor     a
+        out     ($05), a                ; tone gate off: port $06 is the DAC
+        ret
+        ; ---- serial mouse: the timer interrupt plays it (mouse.a80) ----
+.ttone: ld      a, (snd_p06)
+        or      b
+        ld      c, a                    ; C = "on" level
+        ld      d, 0
+        ld      hl, tk_step_tbl
+        add     hl, de
+        add     hl, de
+        ld      e, (hl)
+        inc     hl
+        ld      d, (hl)
+        di
+        ld      a, c
+        call    TkLevels
+        push    de
+        exx
+        pop     de                      ; DE' = phase step
+        exx
+        ld      hl, TkTone
+        call    TkSetHandler
+        ei
+        ret
+.tnoise:
+        ld      a, b                    ; ticks per sample ~ k rows:
+        add     a, a                    ;   (5 k + 4) / 8, at least 1
+        add     a, a
+        add     a, b
+        add     a, 4
+        rrca
+        rrca
+        rrca
+        and     $1F
+        jr      nz, .tn1
+        inc     a
+.tn1:   di
+        ld      (tk_nzp), a
+        ld      a, (nz_on)
+        call    TkLevels
+        ld      hl, (tk_handler)
+        ld      de, TkNoise
+        or      a
+        sbc     hl, de
+        ld      a, (tk_nzp)
+        exx
+        ld      d, a                    ; D' = ticks per sample
+        jr      z, .tn2
+        ld      b, 1                    ; starting: B' = first sample now,
+        ld      hl, $ACE1               ;   HL' = LFSR (not the tone's phase)
+.tn2:   exx
+        jr      z, .tn3
+        ld      hl, TkNoise
+        call    TkSetHandler
+.tn3:   ei
+        ret
+.silent:
+        call    NoiseOff
+        ld      a, (snd_p06)
+        out     ($06), a
+        ret
+
+;-----------------------------------------------------------------------------
+; NoiseOff - stop the noise samples and the generator's timer
+;-----------------------------------------------------------------------------
+NoiseOff:
+        ld      a, (snd_timer)
+        or      a
+        jr      z, .nt
+        di
+        xor     a
+        ld      (noise_k), a
+        push    hl
+        ld      hl, TkSil
+        call    TkSetHandler
+        pop     hl
+        ld      a, (nz_off)
+        out     ($06), a
+        ei
+        ret
+.nt:    di
+        xor     a
+        out     ($05), a                ; tone and timer off
+        ld      (noise_k), a
+        ld      (gap_left), a           ; (a late timer sample ends the gap)
+        ei
+        ret
+
+;-----------------------------------------------------------------------------
+; UpdateAudio - one tick of the arcade sound engine (arcade $7A37)
+;-----------------------------------------------------------------------------
+UpdateAudio:
+        ; channels without a stream only hold their value (their duration
+        ; counter is reset whenever a stream starts), so they are skipped;
+        ; registers 7 (AUDC4) .. 0 (AUDF1) in that order
+        ld      hl, audio_dur_ctr + 7
+        ld      de, audio_indices + 7
+        ld      b, 8
+.loop:  ld      a, (de)
+        or      a
+        jr      z, .next                ; no stream
+        dec     (hl)
+        call    z, UaChunk              ; current value done
+.next:  dec     hl
+        dec     de
+        djnz    .loop
+.engine:
+        ; ---- engine sounds (fliers and smart bombs) on channel 4 ----
+        ld      a, (audio_indices + 6)
+        or      a
+        ret     nz
+        ld      a, (engine_sfx_flags)
+        or      a
+        ret     z
+        rlca
+        rlca
+        and     3                       ; 1 = flier, 2 = bomb, 3 = both
+        ld      e, a
+        ld      d, 0
+        ld      hl, engine_freq_en - 1
+        add     hl, de
+        ld      a, (engine_sfx_freq)
+        cp      (hl)
+        jr      nz, .upd
+        ld      hl, engine_freq_st - 1
+        add     hl, de
+        ld      a, (hl)
+        jr      .setf
+.upd:   sub     2
+.setf:  ld      (engine_sfx_freq), a
+        ld      (audio_values + 6), a
+        ld      a, %10100100            ; pure tone, volume 4
+        ld      (audio_values + 7), a
+        ret
+
+
+; UaChunk - the next value of channel B-1's stream (A = stream index):
+; the arcade engine's per-channel step, unchanged
+UaChunk:
+        push    hl
+        push    de
+        push    bc
+        ld      c, b
+        dec     c                       ; C = register number
+        ld      e, c
+        ld      d, 0
+        ld      ix, audio_values
+        add     ix, de
+        ld      e, a                    ; DE = stream index
+        ; an audible AUDC about to change: keep it and its AUDF (not yet
+        ; stepped this tick, registers go 7 .. 0) in case it goes silent
+        bit     0, c
+        jr      z, .nohold
+        ld      a, (ix + 0)
+        and     $0F
+        jr      z, .nohold
+        ld      a, (ix - 1)
+        ld      (ix + hold_values - audio_values - 1), a
+        ld      a, (ix + 0)
+        ld      (ix + hold_values - audio_values), a
+        ld      (hold_any), a
+.nohold:
+        dec     (ix + audio_rep_ctr - audio_values)
+        jr      nz, .reps
+        ; next chunk: value, duration, (increment), repeats
+        ld      hl, sfx_audio_data
+        add     hl, de
+        ld      a, (hl)
+        ld      (ix + 0), a
+        inc     hl
+        ld      a, (hl)
+        ld      (ix + audio_dur_ctr - audio_values), a
+        or      a
+        jr      nz, .more
+        ld      (ix + audio_indices - audio_values), a   ; end of the stream
+        ld      (ix + 0), a
+        jr      .ret
+.more:  inc     hl
+        inc     hl
+        ld      a, (hl)
+        ld      (ix + audio_rep_ctr - audio_values), a
+        ld      a, e
+        add     a, 4
+        ld      (ix + audio_indices - audio_values), a
+        jr      .ret
+.reps:  ; same chunk again: reload the duration, add the increment
+        ld      hl, sfx_audio_data - 3
+        add     hl, de
+        ld      a, (hl)
+        ld      (ix + audio_dur_ctr - audio_values), a
+        inc     hl
+        ld      a, (ix + 0)
+        add     a, (hl)
+        ld      b, a
+        ld      a, (last_sound_started)
+        bit     6, a
+        ld      a, b
+        jr      z, .set                 ; not "bonus city"
+        ld      a, c
+        cp      1
+        ld      a, b
+        jr      z, .set                 ; its volume is not randomised
+        ld      a, r                    ; random pitch (arcade: POKEY random)
+        and     %00011110
+        jr      nz, .set
+        ld      a, 30
+.set:   ld      (ix + 0), a
+.ret:   pop     bc
+        pop     de
+        pop     hl
+        ret
+
+engine_freq_en: db      $30, $00, $00
+engine_freq_st: db      $70, $30, $30
+
+;-----------------------------------------------------------------------------
+; Effect tables (arcade $78F1 / $7931)
+;-----------------------------------------------------------------------------
+sfx_indices:
+        db      $00,$00,$00,$00,$00,$00,$7d,$83 ; $01 silo is low
+        db      $01,$07,$0d,$13,$00,$00,$00,$00 ; $02 explosion
+        db      $00,$00,$00,$00,$19,$33,$00,$00 ; $04 ABM launched
+        db      $41,$47,$00,$00,$00,$00,$00,$00 ; $08 bonus points
+        db      $5d,$77,$00,$00,$00,$00,$00,$00 ; $10 start of wave
+        db      $91,$97,$9d,$a3,$00,$00,$00,$00 ; $20 game over
+        db      $4d,$53,$00,$00,$00,$00,$00,$00 ; $40 bonus city used
+        db      $00,$00,$00,$00,$00,$00,$a9,$b3 ; $80 unable to fire
+
+; priority class * 2 of each effect (the newest of a class gets +1)
+sfx_class:
+        db      4                       ; $01 silo low
+        db      4                       ; $02 explosion
+        db      4                       ; $04 ABM launch
+        db      2                       ; $08 bonus points
+        db      2                       ; $10 start of wave
+        db      8                       ; $20 game over
+        db      2                       ; $40 bonus city
+        db      6                       ; $80 unable to fire
+
+; streams of chunks: value, duration (ticks), increment, repeats; $00,$00 ends
+sfx_audio_data:
+        db      $00
+        db      $a0,$10,$04,$10, $00,$00                        ; +$01 $02 F1
+        db      $86,$40,$fe,$04, $00,$00                        ; +$07 $02 C1
+        db      $c0,$10,$04,$10, $00,$00                        ; +$0d $02 F2
+        db      $86,$40,$fe,$04, $00,$00                        ; +$13 $02 C2
+        db      $60,$10,$00,$01, $50,$10,$f8,$01, $48,$10,$18,$01 ; +$19 $04 F3
+        db      $60,$18,$f0,$01, $60,$10,$f8,$01, $60,$10,$08,$10
+        db      $00,$00
+        db      $82,$20,$02,$01, $84,$10,$00,$04, $84,$38,$ff,$04 ; +$33 $04 C3
+        db      $00,$00
+        db      $10,$04,$00,$01, $00,$00                        ; +$41 $08 F1
+        db      $2f,$04,$0f,$01, $00,$00                        ; +$47 $08 C1
+        db      $18,$18,$00,$18, $00,$00                        ; +$4d $40 F1
+        db      $a4,$18,$00,$18, $a0,$10,$00,$02, $00,$00       ; +$53 $40 C1
+        db      $10,$02,$01,$20, $10,$02,$01,$20, $10,$02,$01,$20 ; +$5d $10 F1
+        db      $10,$02,$01,$20, $10,$02,$01,$20, $10,$02,$01,$20
+        db      $00,$00
+        db      $a4,$02,$00,$c0, $00,$00                        ; +$77 $10 C1
+        db      $20,$80,$00,$03, $00,$00                        ; +$7d $01 F4
+        db      $a3,$40,$fd,$02, $a3,$40,$fd,$02, $a3,$40,$fd,$02 ; +$83 $01 C4
+        db      $00,$00
+        db      $40,$ff,$02,$08, $00,$00                        ; +$91 $20 F1
+        db      $88,$ff,$ff,$08, $00,$00                        ; +$97 $20 C1
+        db      $c0,$ff,$02,$08, $00,$00                        ; +$9d $20 F2
+        db      $88,$ff,$ff,$08, $00,$00                        ; +$a3 $20 C2
+        db      $18,$02,$ff,$10, $08,$20,$00,$01, $00,$00       ; +$a9 $80 F4
+        db      $a4,$10,$ff,$04, $00,$00                        ; +$b3 $80 C4
+
+; TVC pitch register for POKEY AUDF 0..255 (64 kHz clock):
+; f = 63921 / (2 (N + 1)) = 195312.5 / (4096 - reg)
+; serial mouse: phase step of the square wave per timer tick (2411 Hz) for
+; AUDF N: 65536 * 31960 / (N + 1) / 2411.3, at most half the tick rate
+tk_step_tbl:
+        dw      $8000, $8000, $8000, $8000, $8000, $8000, $8000, $8000
+        dw      $8000, $8000, $8000, $8000, $8000, $8000, $8000, $8000
+        dw      $8000, $8000, $8000, $8000, $8000, $8000, $8000, $8000
+        dw      $8000, $8000, $7DAC, $792F, $7501, $711B, $6D75, $6A09
+        dw      $66D3, $63CC, $60F2, $5E41, $5BB5, $594B, $5701, $54D4
+        dw      $52C2, $50CA, $4EE9, $4D1E, $4B67, $49C4, $4832, $46B1
+        dw      $453F, $43DD, $4288, $4141, $4006, $3ED6, $3DB2, $3C97
+        dw      $3B87, $3A81, $3983, $388D, $37A0, $36BA, $35DC, $3505
+        dw      $3434, $3369, $32A5, $31E6, $312D, $3079, $2FCA, $2F20
+        dw      $2E7B, $2DDA, $2D3E, $2CA6, $2C11, $2B80, $2AF3, $2A6A
+        dw      $29E4, $2961, $28E2, $2865, $27EB, $2775, $2700, $268F
+        dw      $2620, $25B4, $254A, $24E2, $247C, $2419, $23B8, $2358
+        dw      $22FB, $22A0, $2246, $21EE, $2198, $2144, $20F1, $20A0
+        dw      $2051, $2003, $1FB6, $1F6B, $1F21, $1ED9, $1E92, $1E4C
+        dw      $1E07, $1DC4, $1D81, $1D40, $1D00, $1CC1, $1C84, $1C47
+        dw      $1C0B, $1BD0, $1B96, $1B5D, $1B25, $1AEE, $1AB8, $1A82
+        dw      $1A4E, $1A1A, $19E7, $19B5, $1983, $1952, $1922, $18F3
+        dw      $18C4, $1897, $1869, $183D, $1811, $17E5, $17BA, $1790
+        dw      $1767, $173E, $1715, $16ED, $16C6, $169F, $1679, $1653
+        dw      $162D, $1609, $15E4, $15C0, $159D, $157A, $1557, $1535
+        dw      $1513, $14F2, $14D1, $14B1, $1491, $1471, $1451, $1432
+        dw      $1414, $13F6, $13D8, $13BA, $139D, $1380, $1364, $1347
+        dw      $132C, $1310, $12F5, $12DA, $12BF, $12A5, $128B, $1271
+        dw      $1257, $123E, $1225, $120C, $11F4, $11DC, $11C4, $11AC
+        dw      $1195, $117E, $1167, $1150, $1139, $1123, $110D, $10F7
+        dw      $10E2, $10CC, $10B7, $10A2, $108D, $1079, $1064, $1050
+        dw      $103C, $1028, $1015, $1001, $0FEE, $0FDB, $0FC8, $0FB5
+        dw      $0FA3, $0F91, $0F7E, $0F6C, $0F5B, $0F49, $0F37, $0F26
+        dw      $0F15, $0F04, $0EF3, $0EE2, $0ED1, $0EC1, $0EB0, $0EA0
+        dw      $0E90, $0E80, $0E70, $0E61, $0E51, $0E42, $0E32, $0E23
+        dw      $0E14, $0E05, $0DF7, $0DE8, $0DD9, $0DCB, $0DBD, $0DAF
+        dw      $0DA1, $0D93, $0D85, $0D77, $0D69, $0D5C, $0D4E, $0D41
+
+tone_tbl:
+        dw      $FFA,$FF4,$FEE,$FE8,$FE1,$FDB,$FD5,$FCF
+        dw      $FC9,$FC3,$FBD,$FB7,$FB1,$FAA,$FA4,$F9E
+        dw      $F98,$F92,$F8C,$F86,$F80,$F7A,$F73,$F6D
+        dw      $F67,$F61,$F5B,$F55,$F4F,$F49,$F43,$F3C
+        dw      $F36,$F30,$F2A,$F24,$F1E,$F18,$F12,$F0C
+        dw      $F05,$EFF,$EF9,$EF3,$EED,$EE7,$EE1,$EDB
+        dw      $ED5,$ECE,$EC8,$EC2,$EBC,$EB6,$EB0,$EAA
+        dw      $EA4,$E9E,$E97,$E91,$E8B,$E85,$E7F,$E79
+        dw      $E73,$E6D,$E67,$E60,$E5A,$E54,$E4E,$E48
+        dw      $E42,$E3C,$E36,$E30,$E29,$E23,$E1D,$E17
+        dw      $E11,$E0B,$E05,$DFF,$DF9,$DF2,$DEC,$DE6
+        dw      $DE0,$DDA,$DD4,$DCE,$DC8,$DC2,$DBB,$DB5
+        dw      $DAF,$DA9,$DA3,$D9D,$D97,$D91,$D8B,$D84
+        dw      $D7E,$D78,$D72,$D6C,$D66,$D60,$D5A,$D54
+        dw      $D4D,$D47,$D41,$D3B,$D35,$D2F,$D29,$D23
+        dw      $D1D,$D16,$D10,$D0A,$D04,$CFE,$CF8,$CF2
+        dw      $CEC,$CE6,$CDF,$CD9,$CD3,$CCD,$CC7,$CC1
+        dw      $CBB,$CB5,$CAF,$CA8,$CA2,$C9C,$C96,$C90
+        dw      $C8A,$C84,$C7E,$C78,$C71,$C6B,$C65,$C5F
+        dw      $C59,$C53,$C4D,$C47,$C41,$C3A,$C34,$C2E
+        dw      $C28,$C22,$C1C,$C16,$C10,$C0A,$C03,$BFD
+        dw      $BF7,$BF1,$BEB,$BE5,$BDF,$BD9,$BD3,$BCC
+        dw      $BC6,$BC0,$BBA,$BB4,$BAE,$BA8,$BA2,$B9C
+        dw      $B95,$B8F,$B89,$B83,$B7D,$B77,$B71,$B6B
+        dw      $B65,$B5E,$B58,$B52,$B4C,$B46,$B40,$B3A
+        dw      $B34,$B2E,$B27,$B21,$B1B,$B15,$B0F,$B09
+        dw      $B03,$AFD,$AF7,$AF0,$AEA,$AE4,$ADE,$AD8
+        dw      $AD2,$ACC,$AC6,$AC0,$AB9,$AB3,$AAD,$AA7
+        dw      $AA1,$A9B,$A95,$A8F,$A89,$A82,$A7C,$A76
+        dw      $A70,$A6A,$A64,$A5E,$A58,$A52,$A4B,$A45
+        dw      $A3F,$A39,$A33,$A2D,$A27,$A21,$A1B,$A14
+        dw      $A0E,$A08,$A02,$9FC,$9F6,$9F0,$9EA,$9E4
+
+;-----------------------------------------------------------------------------
+; variables (audio_indices, audio_values and chan_key must stay together)
+;-----------------------------------------------------------------------------
+audio_indices:  ds      8
+audio_values:   ds      8
+chan_key:       ds      4
+audio_dur_ctr:  ds      8
+audio_rep_ctr:  ds      8
+hold_values:    ds      8               ; last audible AUDF/AUDC (SoundFrame)
+hold_any:       db      0
+snd_vals:       dw      audio_values    ; the values SoundOutput plays
+engine_sfx_flags: db    0
+engine_sfx_freq: db     0
+last_sound_started: db  0
+snd_tick_acc:   db      0
+snd_p06:        db      0
+nz_kc:          db      0               ; k of nz_first ... nz_p05, 0: none

@@ -1,0 +1,17 @@
+# build output (build/master.asm is the source list and is kept)
+build/*
+!build/master.asm
+
+# assembler binaries: download SjASMPlus yourself (see README)
+bin/
+
+# third-party reference material, not redistributable here
+docs/*.mhtml
+docs/GGMusic/
+docs/MissileDefense3D/
+docs/PSGlib-master/
+
+# local tool settings
+.claude/
+__pycache__/
+*.pyc

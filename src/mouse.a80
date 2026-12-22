@@ -1,0 +1,473 @@
+;=============================================================================
+; mouse.a80 - mouse input (the arcade has a trackball; a mouse is the closest)
+;
+; InitMouse looks for, in this order:
+;   1. a TVC256k++ card with a USB mouse (card id 3 in port $5A; register
+;      REG_USB_DETECTED = 1). It is read once per frame through the card's
+;      second register context (ports base+4 / base+5), so the interrupt
+;      handler never disturbs anybody else's register selection.
+;   2. a serial card (card id 0) with a Microsoft mouse (1200 baud, 7N1, 3-byte
+;      packets). The card's 8251 takes its baud clock from the TVC sound
+;      generator, so with a serial mouse the generator stays at 1200 x 16
+;      baud for good (pitch $FAF): its interrupt, every 1296 cycles, polls the
+;      UART (TkISR) and plays the sound through the volume DAC (sound.a80).
+; The joystick and the keys always work as well.
+;
+; ReadControls (irq.a80) turns the motion into trackball-style counts in
+; mouse_h / mouse_v (1/2 pixel units, like trk_h / trk_v), and the buttons
+; into fire buttons: left = left silo, right = right silo, middle or left +
+; right together = centre silo.
+;=============================================================================
+
+MS_NONE         equ 0
+MS_TVC256K      equ 1
+MS_SERIAL       equ 2
+
+REG_USB_DETECTED equ $D0                ; TVC256k++: 0 none, 1 mouse, 2 pendrive
+REG_USB_MOUSE   equ $D1                 ; buttons, dx, dy (auto-increment)
+REG_FW_MAJOR    equ $C3
+
+UART_MODE       equ $4A                 ; 1 stop bit, no parity, 7 bits, x16
+UART_CMD_OFF    equ $14                 ; error reset, receiver on, DTR / RTS off
+UART_CMD_ON     equ $36                 ; + DTR and RTS: the mouse is powered
+TK_P04          equ $AF                 ; pitch $FAF: 3125000 / 81 / 2 = 19290 Hz
+TK_P05          equ $0F                 ;   = 16 x 1205.6 baud
+TK_P05_IRQ      equ TK_P05 | $20
+
+;-----------------------------------------------------------------------------
+; InitMouse - interrupts off, sound generator idle (after InitSound)
+;-----------------------------------------------------------------------------
+InitMouse:
+        xor     a
+        ld      (ms_kind), a
+        ld      (snd_timer), a
+        ld      (ms_dx), a
+        ld      (ms_dy), a
+        ld      (ms_btn), a
+        ld      (ms_state), a
+        ld      (mouse_h), a
+        ld      (mouse_v), a
+        in      a, ($5A)                ; card ids, 2 bits per slot
+        ld      (ms_ids), a
+        ; ---- 1: TVC256k++ with a USB mouse ----
+        ld      b, 0
+.t1:    call    .slotid
+        cp      3
+        jr      nz, .n1
+        call    .base
+        add     a, 4
+        ld      c, a                    ; second context: select
+        ld      a, REG_FW_MAJOR
+        out     (c), a
+        inc     c
+        in      a, (c)
+        dec     c
+        inc     a
+        jr      z, .n1                  ; $FF: nothing there
+        ld      a, REG_USB_DETECTED
+        out     (c), a
+        inc     c
+        in      a, (c)
+        dec     c
+        cp      1
+        jr      nz, .n1
+        ld      a, c
+        ld      (ms_port), a
+        ld      a, MS_TVC256K
+        ld      (ms_kind), a
+        ret
+.n1:    inc     b
+        ld      a, b
+        cp      4
+        jr      nz, .t1
+        ; ---- 2: serial card with a Microsoft mouse ----
+        ld      b, 0
+.t2:    call    .slotid
+        or      a
+        jr      nz, .n2
+        call    .base
+        ld      c, a
+        push    bc
+        call    SerialProbe
+        pop     bc
+        jr      nc, .ser
+.n2:    inc     b
+        ld      a, b
+        cp      4
+        jr      nz, .t2
+        ret
+.ser:   ld      a, c
+        ld      (TkByte.dt + 1), a      ; data port
+        inc     a
+        ld      (TkSil.st + 1), a       ; status port
+        ld      (TkTone.st + 1), a
+        ld      (TkNoise.st + 1), a
+        ld      (PollUart.st + 1), a
+        dec     a
+        ld      (PollUart.dt + 1), a
+        ld      a, MS_SERIAL
+        ld      (ms_kind), a
+        ld      a, 1
+        ld      (snd_timer), a          ; sound through the DAC from now on
+        ret
+
+; A = card id of slot B
+.slotid:
+        ld      a, (ms_ids)
+        push    bc
+        inc     b
+.sl:    dec     b
+        jr      z, .sd
+        rrca
+        rrca
+        jr      .sl
+.sd:    pop     bc
+        and     3
+        ret
+
+; A = port base of slot B: (B + 1) * 16
+.base:  ld      a, b
+        inc     a
+        rlca
+        rlca
+        rlca
+        rlca
+        ret
+
+;-----------------------------------------------------------------------------
+; SerialProbe - C = data port of a serial card (C + 1 = control / status).
+;   Starts the 1200 baud clock, resets the 8251, powers the mouse up (DTR,
+;   RTS) and waits ~0.3 s for its identification byte.
+;   NC: a mouse answered (clock left running); C: none (clock stopped).
+;-----------------------------------------------------------------------------
+SerialProbe:
+        ld      a, TK_P04
+        out     ($04), a
+        ld      a, TK_P05               ; tone gate and interrupt off
+        out     ($05), a
+        inc     c                       ; control
+        xor     a
+        out     (c), a                  ; make sure the next write is a command
+        out     (c), a
+        out     (c), a
+        ld      a, $40                  ; internal reset
+        out     (c), a
+        ld      a, UART_MODE
+        out     (c), a
+        ld      a, UART_CMD_OFF         ; mouse off ...
+        out     (c), a
+        ld      hl, 1200                ; ... for ~50 ms
+        call    .drain
+        ld      a, UART_CMD_ON          ; ... and on again: it says "M"
+        out     (c), a
+        ld      hl, 7000                ; wait up to ~0.3 s
+.w:     in      a, (c)
+        and     2                       ; RxRDY
+        jr      nz, .got
+        dec     hl
+        ld      a, h
+        or      l
+        jr      nz, .w
+        ld      a, $40                  ; nothing: reset the UART, stop the clock
+        out     (c), a
+        xor     a
+        out     ($05), a
+        dec     c
+        scf
+        ret
+.got:   ld      hl, 1200                ; read the rest of the greeting
+        call    .drain
+        dec     c
+        or      a
+        ret
+
+; read and drop received bytes for HL loops (~42 cycles each)
+.drain: in      a, (c)
+        and     2
+        jr      z, .dn
+        dec     c
+        in      a, (c)
+        inc     c
+.dn:    dec     hl
+        ld      a, h
+        or      l
+        jr      nz, .drain
+        ret
+
+;-----------------------------------------------------------------------------
+; Timer interrupt with a serial mouse, every 1296 cycles between the two
+; raster interrupts (see TimerOn): one handler per sound mode, so that a tick
+; does only what it must. tk_handler is the one in use; SoundOutput changes
+; it. They keep their state in the shadow registers, which nothing else uses:
+;   C'  = ticks left before the next raster interrupt
+;   tone : HL' = phase, DE' = phase step (square wave: bit 15 of the phase)
+;   noise: HL' = LFSR, B' = ticks to the next sample, D' = ticks per sample
+; The two output levels are patched in as "and on ^ off / xor off".
+; Each one polls the 8251 (a byte comes every 7.5 ms at 1200 baud).
+;-----------------------------------------------------------------------------
+TkSil:  push    af
+        exx
+        out     (IRQ_CLEAR_PORT), a
+.st:    in      a, (0)                  ; (patched) 8251 status
+        and     2
+        jr      nz, TkByte
+        dec     c
+        jr      z, TkEnd
+        exx
+        pop     af
+        ei
+        ret
+
+TkTone: push    af
+        exx
+        out     (IRQ_CLEAR_PORT), a
+        add     hl, de
+        ld      a, h
+        rla
+        sbc     a, a
+.k:     and     0                       ; (patched) on ^ off
+.o:     xor     0                       ; (patched) off
+        out     ($06), a
+.st:    in      a, (0)                  ; (patched) 8251 status
+        and     2
+        jr      nz, TkByte
+        dec     c
+        jr      z, TkEnd
+        exx
+        pop     af
+        ei
+        ret
+
+TkNoise:
+        push    af
+        exx
+        out     (IRQ_CLEAR_PORT), a
+        dec     b
+        jr      nz, .poll
+        ld      b, d
+        add     hl, hl
+        jr      nc, .n1
+        ld      a, l
+        xor     $2D
+        ld      l, a
+.n1:    ld      a, l
+        rra
+        sbc     a, a
+.k:     and     0                       ; (patched) on ^ off
+.o:     xor     0                       ; (patched) off
+        out     ($06), a
+.poll:
+.st:    in      a, (0)                  ; (patched) 8251 status
+        and     2
+        jr      nz, TkByte
+        dec     c
+        jr      z, TkEnd
+        exx
+        pop     af
+        ei
+        ret
+
+; PollUart - from the raster interrupts while there is no timer: a byte
+; from the mouse, if there is one. Destroys A, HL.
+PollUart:
+.st:    in      a, (0)                  ; (patched) 8251 status
+        and     2
+        ret     z
+.dt:    in      a, (0)                  ; (patched) 8251 data
+        jp      MsByte
+
+; a byte from the mouse (shadow registers in use)
+TkByte: push    hl
+        push    bc
+        push    de
+.dt:    in      a, (0)                  ; (patched) 8251 data
+        call    MsByte
+        pop     de
+        pop     bc
+        pop     hl
+        dec     c
+        jr      z, TkEnd
+        exx
+        pop     af
+        ei
+        ret
+
+; the last tick: timer interrupt off, the raster handler next
+TkEnd:  ld      a, TK_P05
+        out     ($05), a
+        xor     a
+        ld      (tk_active), a
+        ld      a, (gap_next)
+        ld      (ISR_TARGET), a
+        ld      a, (gap_next + 1)
+        ld      (ISR_TARGET + 1), a
+        exx
+        pop     af
+        ei
+        ret
+
+; TkSetHandler - HL = TkSil / TkTone / TkNoise (interrupts off)
+TkSetHandler:
+        ld      (tk_handler), hl
+        ld      a, (tk_active)
+        or      a
+        ret     z
+        ld      (ISR_TARGET), hl        ; ticking now: from the next one
+        ret
+
+; TkLevels - A = "on" level of port $06: patch it into the tone and noise
+; handlers (interrupts off)
+TkLevels:
+        push    bc
+        ld      b, a
+        ld      a, (nz_off)
+        ld      (TkTone.o + 1), a
+        ld      (TkNoise.o + 1), a
+        xor     b
+        ld      (TkTone.k + 1), a
+        ld      (TkNoise.k + 1), a
+        pop     bc
+        ret
+
+; MsByte - A = byte from the mouse (Microsoft protocol, 7 bits):
+;   1st: 01LRYYXX  2nd: 00XXXXXX  3rd: 00YYYYYY
+MsByte:
+        push    bc
+        bit     6, a
+        jr      z, .cont
+        ld      (ms_b1), a              ; first byte of a packet
+        ld      a, 1
+        ld      (ms_state), a
+        pop     bc
+        ret
+.cont:  ld      c, a
+        ld      a, (ms_state)
+        or      a
+        jr      z, .x                   ; not in a packet
+        dec     a
+        jr      nz, .dy
+        ld      a, (ms_b1)              ; X: (b1 & 3) << 6 | b2
+        rrca
+        rrca
+        and     $C0
+        or      c
+        ld      hl, ms_dx
+        call    MsAcc
+        ld      a, 2
+        ld      (ms_state), a
+        jr      .x
+.dy:    ld      a, (ms_b1)              ; Y: (b1 & $0C) << 4 | b3
+        rlca
+        rlca
+        rlca
+        rlca
+        and     $C0
+        or      c
+        ld      hl, ms_dy
+        call    MsAcc
+        ld      a, (ms_b1)              ; buttons: bit 5 left, bit 4 right
+        ld      c, 0
+        bit     5, a
+        jr      z, .nl
+        set     0, c
+.nl:    bit     4, a
+        jr      z, .nr
+        set     2, c
+.nr:    ld      a, c
+        ld      (ms_btn), a
+        xor     a
+        ld      (ms_state), a
+.x:     pop     bc
+        ret
+
+; (HL) += A, signed, saturating. Destroys B.
+MsAcc:  ld      b, a
+        add     a, (hl)
+        jp      po, .ok
+        ld      a, $7F
+        bit     7, b
+        jr      z, .ok
+        ld      a, $80
+.ok:    ld      (hl), a
+        ret
+
+;-----------------------------------------------------------------------------
+; MouseControls - from ReadControls (interrupts on): motion into mouse_h /
+;   mouse_v, buttons ORed into B as fire buttons. Preserves B otherwise.
+;-----------------------------------------------------------------------------
+MouseControls:
+        ld      a, (ms_kind)
+        or      a
+        ret     z
+        push    bc
+        cp      MS_SERIAL
+        jr      z, .ser
+        ld      a, (ms_port)
+        ld      c, a
+        ld      a, REG_USB_MOUSE
+        out     (c), a
+        inc     c
+        in      b, (c)                  ; buttons: 1 left, 2 middle, 4 right
+        in      d, (c)                  ; dx
+        in      e, (c)                  ; dy
+        jr      .got
+.ser:   di
+        ld      a, (ms_dx)
+        ld      d, a
+        ld      a, (ms_dy)
+        ld      e, a
+        xor     a
+        ld      (ms_dx), a
+        ld      (ms_dy), a
+        ld      a, (ms_btn)
+        ld      b, a
+        ei
+.got:   ld      a, b
+        ld      (ms_cur), a
+        ld      hl, mouse_h             ; 2 half-pixels per count
+        ld      a, d
+        call    MsAcc
+        ld      a, d
+        call    MsAcc
+        ld      hl, mouse_v             ; arcade y grows upwards
+        xor     a
+        sub     e
+        ld      d, a
+        call    MsAcc
+        ld      a, d
+        call    MsAcc
+        ; buttons -> fire buttons
+        ld      a, (ms_cur)
+        pop     bc
+        and     7
+        ret     z
+        ld      c, a
+        and     5
+        cp      5
+        jr      z, .ctr                 ; left + right: centre
+        bit     0, c
+        jr      z, .nl
+        set     2, b                    ; FIRE_L
+.nl:    bit     2, c
+        jr      z, .nr
+        set     0, b                    ; FIRE_R
+.nr:    bit     1, c
+        ret     z
+.ctr:   set     1, b                    ; FIRE_C
+        ret
+
+ms_kind:        db 0                    ; MS_NONE / MS_TVC256K / MS_SERIAL
+ms_ids:         db 0
+ms_port:        db 0                    ; TVC256k++: second context select port
+ms_dx:          db 0                    ; serial: counts since the last frame
+ms_dy:          db 0
+ms_btn:         db 0                    ; serial: 1 left, 4 right
+ms_cur:         db 0
+ms_state:       db 0                    ; serial: packet byte expected next
+ms_b1:          db 0
+mouse_h:        db 0                    ; motion for the crosshairs (1/2 px)
+mouse_v:        db 0
+snd_timer:      db 0                    ; 1: sound through the timer interrupt
+tk_handler:     dw TkSil                ; timer handler of the current sound
+tk_active:      db 0                    ; 1: the timer interrupt is on
+tk_nzp:         db 1                    ; ticks per noise sample

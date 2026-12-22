@@ -1,0 +1,62 @@
+;=============================================================================
+; font.a80 - 8x8 1-bit glyphs extracted from the Missile Command ROM
+; (6502disassembly.com, glyphs_0/glyphs_2/glyphs_6).
+;
+; Stored exactly as in the ROM: byte 0 = BOTTOM row, byte 7 = TOP row, MSB=left.
+; The renderer reads byte 7 down to byte 0 so row 0 is at the top.
+;
+; Contiguous ASCII table, first char = ' ' ($20), last = 'Z' ($5A).
+;   glyph_addr = FONT_BASE + (ascii - $20) * 8
+;=============================================================================
+FONT_FIRST_CHAR equ $20
+
+FONT_BASE:
+        ds      8                               ; $20 ' ' space (blank)
+        ds      8*15                            ; $21-$2F unused punctuation (blank)
+
+        ; $30-$39 digits '0'-'9'
+        db      $38,$44,$c6,$c6,$c6,$44,$38,$00 ; 0
+        db      $fc,$30,$30,$30,$30,$70,$30,$00 ; 1
+        db      $fe,$e0,$78,$3c,$0e,$c6,$7c,$00 ; 2
+        db      $7c,$c6,$06,$3c,$18,$0c,$7e,$00 ; 3
+        db      $0c,$0c,$fe,$cc,$6c,$3c,$1c,$00 ; 4
+        db      $7c,$c6,$06,$06,$fc,$c0,$fc,$00 ; 5
+        db      $7c,$c6,$c6,$fc,$c0,$60,$3c,$00 ; 6
+        db      $30,$30,$30,$18,$0c,$c6,$fe,$00 ; 7
+        db      $7c,$86,$9e,$78,$e4,$c4,$78,$00 ; 8
+        db      $78,$0c,$06,$7e,$c6,$c6,$7c,$00 ; 9
+
+        db      $30,$30,$00,$30,$30,$00,$00,$00 ; $3A ':'
+        ds      8*4                             ; $3B-$3E unused (blank)
+        db      $3c,$52,$9d,$95,$9d,$42,$3c,$00 ; $3F '?' -> (P) sound-copyright
+        db      $3c,$42,$99,$91,$99,$42,$3c,$00 ; $40 '@' -> (C) copyright
+
+        ; $41-$5A letters 'A'-'Z'
+        db      $c6,$c6,$fe,$c6,$c6,$6c,$38,$00 ; A
+        db      $fc,$c6,$c6,$fc,$c6,$c6,$fc,$00 ; B
+        db      $3c,$66,$c0,$c0,$c0,$66,$3c,$00 ; C
+        db      $f8,$cc,$c6,$c6,$c6,$cc,$f8,$00 ; D
+        db      $fc,$c0,$c0,$f8,$c0,$c0,$fc,$00 ; E
+        db      $c0,$c0,$c0,$fc,$c0,$c0,$fe,$00 ; F
+        db      $3e,$66,$c6,$ce,$c0,$60,$3e,$00 ; G
+        db      $c6,$c6,$c6,$fe,$c6,$c6,$c6,$00 ; H
+        db      $fc,$30,$30,$30,$30,$30,$fc,$00 ; I
+        db      $7c,$c6,$06,$06,$06,$06,$06,$00 ; J
+        db      $ce,$dc,$f8,$f0,$d8,$cc,$c6,$00 ; K
+        db      $fc,$c0,$c0,$c0,$c0,$c0,$c0,$00 ; L
+        db      $c6,$c6,$d6,$fe,$fe,$ee,$c6,$00 ; M
+        db      $c6,$ce,$de,$fe,$f6,$e6,$c6,$00 ; N
+        db      $7c,$c6,$c6,$c6,$c6,$c6,$7c,$00 ; O
+        db      $c0,$c0,$fc,$c6,$c6,$c6,$fc,$00 ; P
+        db      $7a,$cc,$de,$c6,$c6,$c6,$7c,$00 ; Q
+        db      $ce,$dc,$f8,$ce,$c6,$c6,$fc,$00 ; R
+        db      $7c,$c6,$06,$7c,$c0,$c6,$7c,$00 ; S
+        db      $30,$30,$30,$30,$30,$30,$fc,$00 ; T
+        db      $7c,$c6,$c6,$c6,$c6,$c6,$c6,$00 ; U
+        db      $10,$38,$6c,$ee,$c6,$c6,$c6,$00 ; V
+        db      $c6,$ee,$fe,$fe,$d6,$c6,$c6,$00 ; W
+        db      $c6,$ee,$7c,$38,$7c,$ee,$c6,$00 ; X
+        db      $30,$30,$30,$78,$cc,$cc,$cc,$00 ; Y
+        db      $fe,$e0,$70,$38,$1c,$0e,$fe,$00 ; Z
+
+FONT_LAST_CHAR  equ $5A

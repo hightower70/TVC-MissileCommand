@@ -1,0 +1,2707 @@
+;=============================================================================
+; game.a80 - Missile Command game play, ported from the arcade (rev 3) code.
+;
+; Routine names follow the arcade disassembly (6502disassembly.com, A. McFadden)
+; so the two can be compared side by side.  Coordinates are arcade ones
+; (see gfx.a80).  One game frame = one TVC frame (50 Hz).
+;=============================================================================
+
+; --- function indices (arcade func_index) ---
+FN_INIT_GAME    equ $00
+FN_PREP_WAVE    equ $02
+FN_PLAY_GAME    equ $04
+FN_GAME_OVER    equ $06
+FN_END_WAVE     equ $08
+FN_ABM_BONUS    equ $0a
+FN_CITY_BONUS_CHK equ $0c
+FN_CITY_BONUS_PTS equ $0e
+FN_WAVE_DONE_UPD equ $10
+FN_THE_END      equ $12
+FN_SHOW_TITLE   equ $14
+FN_TITLE_EXPLS  equ $16
+FN_HS_CHECK     equ $18
+FN_ENTER_INITIALS equ $1a
+FN_SHOW_HS      equ $1c
+FN_PAUSE        equ $22
+
+; --- sound effect ids (sound is not implemented yet) ---
+SFX_SILO_LOW    equ $01
+SFX_EXPLOSION   equ $02
+SFX_ABM_LAUNCH  equ $04
+SFX_BONUS_PTS   equ $08
+SFX_START_WAVE  equ $10
+SFX_GAME_OVER   equ $20
+SFX_BONUS_CITY  equ $40
+SFX_CANT_FIRE   equ $80
+
+; --- slot arrays in GSPAGE, accessed as (ix+NAME) with IX = GSPAGE+$80+idx ---
+; missile slots 0-7 ABMs, 8-15 ICBMs/smartbombs, 16 = flier (x/y only),
+; explosions are indexed 0-19 with the EXP* offsets.
+XFRAC           equ $00-$80
+CURX            equ $10-$80
+YFRAC           equ $35-$80
+CURY            equ $45-$80
+STARTX          equ $6A-$80
+STARTY          equ $7A-$80
+TARGX           equ $8A-$80
+TARGY           equ $9A-$80
+EXPRAD          equ $AA-$80
+INCXF           equ $BE-$80
+INCXI           equ $CE-$80
+INCYF           equ $DE-$80
+INCYI           equ $EE-$80
+EXPX            equ CURX + 17
+EXPY            equ CURY + 17
+plane_cur_x     equ GSPAGE + $10 + 16
+flier_cur_y     equ GSPAGE + $45 + 16
+GS_CLEAR_LEN    equ $BE                 ; arrays zeroed at the start of a wave
+
+; IX = GSPAGE + $80 + A
+; (SETIX in definitions.a80 does this inline)
+
+; Rnd - random byte in A (POKEY_RANDOM). Destroys HL.
+Rnd:
+        ld      hl, (rnd_seed)
+        ld      a, h
+        rra
+        ld      a, l
+        rra
+        xor     h
+        ld      h, a
+        ld      a, l
+        rra
+        ld      a, h
+        rra
+        xor     l
+        ld      l, a
+        xor     h
+        ld      h, a
+        ld      (rnd_seed), hl
+        ld      a, r
+        xor     h
+        ret
+
+
+;=============================================================================
+; State machine
+;=============================================================================
+StateMachine:
+        ld      a, (func_index)
+        ld      e, a
+        ld      d, 0
+        ld      hl, fn_table
+        add     hl, de
+        ld      a, (hl)
+        inc     hl
+        ld      h, (hl)
+        ld      l, a
+        jp      (hl)
+
+fn_table:
+        dw      F_InitGame              ; $00
+        dw      F_PrepWave              ; $02
+        dw      F_PlayGame              ; $04
+        dw      F_GameOver              ; $06
+        dw      F_EndOfWave             ; $08
+        dw      F_AbmBonusPts           ; $0a
+        dw      F_CityBonusChk          ; $0c
+        dw      F_CityBonusPts          ; $0e
+        dw      F_WaveDoneUpdate        ; $10
+        dw      F_ShowEndTimes          ; $12
+        dw      F_ShowTitle             ; $14
+        dw      F_TitleExpls            ; $16
+        dw      F_HighScoreCheck        ; $18
+        dw      F_EnterInitials         ; $1a
+        dw      F_ShowHighScores        ; $1c
+        dw      F_Nothing               ; $1e (half credit - no coins here)
+        dw      F_Nothing               ; $20
+        dw      F_PrePlayPause          ; $22
+
+F_Nothing:
+        ld      a, FN_SHOW_TITLE
+        ld      (func_index), a
+        ret
+
+; Func $04: one frame of the game
+F_PlayGame:
+        call    LaunchAttacks
+        call    CheckFireButtons
+        call    UpdateFlier
+        call    UpdateAbms
+        call    UpdateIcbms
+        call    UpdateExplosions
+        call    UpdateCrossPosn
+        jp      CheckWaveDone
+
+; Func $22: pause, then switch to next_func_index
+F_PrePlayPause:
+        ld      a, (game_frame_ctr)
+        and     3
+        jr      nz, .upd
+        ld      a, (frame4_delay_ctr)
+        or      a
+        jr      z, .go
+        dec     a
+        ld      (frame4_delay_ctr), a
+        jr      nz, .upd
+.go:    ld      a, (next_func_index)
+        ld      (func_index), a
+        cp      FN_PLAY_GAME
+        jr      nz, .upd
+        ld      a, (play_mode_flag)
+        or      a
+        jr      z, .upd
+        xor     a
+        call    EraseMessageLine        ; "PLAYER"
+        ld      a, $06
+        call    EraseMessageLine        ; "X POINTS"
+        ld      a, $1e
+        call    EraseMessageLine        ; "ATARI (C)(P) 1980"
+        ld      a, $15
+        call    EraseMessageLine        ; "DEFEND CITIES"
+        xor     a
+        ld      (fire_buttons), a
+.upd:   jp      UpdateCrossPosn
+
+;=============================================================================
+; Crosshairs movement
+;=============================================================================
+UpdateCrossPosn:
+        ld      a, (cross_yc)
+        or      a
+        ret     z
+        ld      a, (play_mode_flag)
+        or      a
+        jr      nz, .joy
+        xor     a
+        ld      (mouse_h), a            ; (no mouse motion saved up)
+        ld      (mouse_v), a
+        call    DemoGamePlay
+        jr      .move
+.joy:   call    JoyToDeltas
+.move:  call    DoUpdateCrossPosn
+        jp      DrawCrosshairs
+
+; JoyToDeltas - joystick -> trackball-style deltas (units of 1/2 pixel per
+; frame, like the arcade's trackball counts), with acceleration.
+JoyToDeltas:
+        ld      a, (joy_state)
+        ld      c, a
+        and     (1 << JOY_UP) | (1 << JOY_DOWN) | (1 << JOY_LEFT) | (1 << JOY_RIGHT)
+        jr      nz, .held
+        xor     a
+        ld      (joy_hold), a
+        di                              ; no direction held: the mouse
+        ld      a, (mouse_h)
+        ld      (trk_h), a
+        ld      a, (mouse_v)
+        ld      (trk_v), a
+        xor     a
+        ld      (mouse_h), a
+        ld      (mouse_v), a
+        ei
+        ret
+.held:  ld      a, (joy_hold)
+        cp      40
+        jr      nc, .max
+        inc     a
+        ld      (joy_hold), a
+.max:   ; speed: 2 + hold/4, max 10 (= 5 pixels per frame); ACCEL doubles
+        srl     a
+        srl     a
+        add     a, 2
+        cp      11
+        jr      c, .sok
+        ld      a, 10
+.sok:   bit     JOY_ACCEL, c
+        jr      z, .nacc
+        add     a, a
+.nacc:  ld      b, a
+        xor     a
+        bit     JOY_RIGHT, c
+        jr      z, .nr
+        ld      a, b
+.nr:    bit     JOY_LEFT, c
+        jr      z, .nl
+        xor     a
+        sub     b
+.nl:    ld      (trk_h), a
+        xor     a
+        bit     JOY_UP, c
+        jr      z, .nu
+        ld      a, b
+.nu:    bit     JOY_DOWN, c
+        jr      z, .nd
+        xor     a
+        sub     b
+.nd:    ld      (trk_v), a
+        ret
+
+; DemoGamePlay - the attract-mode "player"
+; (attract target index lives in sbomb_dir, as in the arcade)
+DemoGamePlay:
+        xor     a
+        ld      (trk_v), a
+        ld      (trk_h), a
+        ld      a, (sbomb_dir)
+        add     a, 8
+        SETIX
+        ld      a, (ix+CURY)
+        or      a
+        call    z, PickIcbmTarget
+        ld      a, (sbomb_dir)
+        add     a, 8
+        SETIX
+        ld      a, (cross_yc)
+        ld      b, a
+        ld      a, (ix+CURY)
+        cp      b
+        jr      nc, .above
+        ld      a, $fe
+        jr      .gotv
+.above: sub     b
+        cp      14
+        jr      nz, .not14
+        xor     a
+        jr      .gotv
+.not14: ld      a, 2
+        jr      nc, .gotv
+        ld      a, $fe
+.gotv:  ld      (trk_v), a
+        ; predicted X = cur_x + low byte of (increment >> 4)
+        ld      h, (ix+INCXI)
+        ld      l, (ix+INCXF)
+        srl     h
+        rr      l
+        srl     h
+        rr      l
+        srl     h
+        rr      l
+        srl     h
+        rr      l
+        ld      a, l
+        add     a, (ix+CURX)
+        ld      b, a
+        ld      a, (cross_xc)
+        ld      c, a
+        ld      a, b
+        cp      c
+        jr      nc, .rtst
+        ld      a, $fe
+        jr      .goth
+.rtst:  jr      nz, .noteq
+        xor     a
+        jr      .goth
+.noteq: ld      a, 2
+.goth:  ld      (trk_h), a
+        ld      b, a
+        ld      a, (trk_v)
+        or      b
+        ret     nz
+        ; in position: fire?
+        ld      a, (active_abm_count)
+        cp      2
+        ret     nc
+        ld      a, (cross_xc)
+        ld      c, 2
+        cp      96
+        jr      c, .s0
+        cp      160
+        jr      nc, .fire
+        ld      c, 1
+        jr      .fire
+.s0:    ld      c, 0
+.fire:  ld      a, (num_explosions)
+        ld      b, a
+        ld      a, (active_abm_count)
+        add     a, b
+        ld      b, a
+        ld      a, (num_live_icbms)
+        ld      d, a
+        ld      a, b
+        cp      d
+        ret     nc
+        ld      b, 0
+        ld      hl, abms_left
+        add     hl, bc
+        ld      a, (hl)
+        or      a
+        ret     z                       ; (guard: the arcade never runs dry here)
+        ld      a, c
+        call    LaunchAbm
+        xor     a
+        ld      (trk_h), a
+        dec     a
+        ld      (trk_v), a
+        ; fall through
+PickIcbmTarget:
+        ld      a, (sbomb_dir)
+        ld      b, a                    ; original
+        ld      c, a
+.loop:  dec     c
+        jp      p, .pos
+        ld      c, 7
+.pos:   ld      a, c
+        cp      b
+        ret     z
+        add     a, 8
+        SETIX
+        ld      a, (ix+CURY)
+        or      a
+        jr      z, .loop
+        ld      a, c
+        ld      (sbomb_dir), a
+        ret
+
+; ApplyTrackAxis - HL -> cross_frac[axis], DE -> cross_xc[axis], A = delta
+;   returns A = new position, clamped to 0..255
+ApplyTrackAxis:
+        ld      c, a                    ; delta * 128 as 8.8: hi = delta>>1 (arith)
+        sra     a
+        ld      b, a                    ; int part
+        ld      a, c
+        rrca
+        and     $80                     ; frac part
+        add     a, (hl)
+        ld      (hl), a
+        ld      a, (de)
+        ld      c, a                    ; old position
+        adc     a, b
+        cp      c
+        ret     z
+        bit     7, b
+        jr      z, .pos
+        ret     c                       ; went down: fine (old > new)
+        xor     a                       ; wrapped below 0
+        ret
+.pos:   ret     nc                      ; went up: fine
+        ld      a, $ff
+        ret
+
+DoUpdateCrossPosn:
+        ld      hl, cross_frac
+        ld      de, cross_xc
+        ld      a, (trk_h)
+        call    ApplyTrackAxis
+        cp      8
+        jr      nc, .x1
+        ld      a, 8
+.x1:    cp      247
+        jr      c, .x2
+        ld      a, 247
+.x2:    ld      (cross_xc), a
+        ld      hl, cross_frac + 1
+        ld      de, cross_yc
+        ld      a, (trk_v)
+        call    ApplyTrackAxis
+        cp      45
+        jr      nc, .y1
+        ld      a, 45
+.y1:    cp      206
+        jr      c, .y2
+        ld      a, 206
+.y2:    ld      (cross_yc), a
+        ret
+
+;=============================================================================
+; Firing
+;=============================================================================
+CheckFireButtons:
+        ld      a, (play_mode_flag)
+        or      a
+        jp      z, .done
+        ld      a, (wave_icbm_count)
+        ld      hl, num_live_icbms
+        or      (hl)
+        ld      hl, wave_sbomb_count
+        or      (hl)
+        ld      hl, num_live_bombs
+        or      (hl)
+        ld      hl, flier_cur_y
+        or      (hl)
+        jr      nz, .targets
+        call    HideCrosshairs
+        jp      .done
+.targets:
+        ld      a, (num_expl_abms)
+        ld      hl, active_abm_count
+        add     a, (hl)
+        cp      16
+        jr      nc, .overload
+        ld      hl, num_live_icbms
+        add     a, (hl)
+        ld      hl, num_live_bombs
+        add     a, (hl)
+        ld      b, a
+        ld      a, (flier_cur_y)
+        or      a
+        ld      a, b
+        jr      z, .nofl
+        inc     a
+.nofl:  ld      hl, num_expl_icbms
+        add     a, (hl)
+        cp      20
+        jr      nc, .overload
+        ; joystick fire: launch from the nearest silo that still has ABMs
+        ld      a, (fire_buttons)
+        bit     3, a
+        jr      z, .nauto
+        call    NearestSilo             ; A = silo bit or 0
+        ld      b, a
+        ld      a, (fire_buttons)
+        and     7
+        or      b
+        jr      nz, .gauto
+        ld      a, SFX_CANT_FIRE
+        call    StartSfx
+        jr      .done
+.gauto: ld      (fire_buttons), a
+.nauto: ld      c, 2
+.btn:   ld      b, 0
+        ld      hl, button_bits
+        add     hl, bc
+        ld      a, (fire_buttons)
+        and     (hl)
+        jr      z, .next
+        ld      hl, abms_left
+        add     hl, bc
+        ld      a, (hl)
+        or      a
+        jr      z, .noammo
+        push    bc
+        ld      a, c
+        call    LaunchAbm
+        pop     bc
+        jr      .next
+.noammo:
+        ld      a, SFX_CANT_FIRE
+        call    StartSfx
+.next:  dec     c
+        jp      p, .btn
+        jr      .done
+.overload:
+        ld      a, (fire_buttons)
+        and     $0f
+        jr      z, .done
+        ld      a, SFX_CANT_FIRE
+        call    StartSfx
+.done:  xor     a
+        ld      (fire_buttons), a
+        ret
+
+button_bits:    db $04, $02, $01
+
+; NearestSilo - A = fire bit of the closest silo with ammo, 0 if none
+NearestSilo:
+        ld      a, $ff
+        ld      (ns_best), a
+        xor     a
+        ld      (ns_bit), a
+        ld      c, 0
+.lp:    ld      b, 0
+        ld      hl, abms_left
+        add     hl, bc
+        ld      a, (hl)
+        or      a
+        jr      z, .nx
+        ld      hl, abm_silo_x_tbl
+        add     hl, bc
+        ld      a, (cross_xc)
+        sub     (hl)
+        jr      nc, .abs
+        neg
+.abs:   ld      e, a
+        ld      a, (ns_best)
+        cp      e
+        jr      c, .nx
+        jr      z, .nx
+        ld      a, e
+        ld      (ns_best), a
+        ld      hl, button_bits
+        add     hl, bc
+        ld      a, (hl)
+        ld      (ns_bit), a
+.nx:    inc     c
+        ld      a, c
+        cp      3
+        jr      c, .lp
+        ld      a, (ns_bit)
+        ret
+
+; LaunchAbm - A = silo (0-2)
+LaunchAbm:
+        ld      (la_silo), a
+        ld      c, 7
+.find:  ld      a, c
+        SETIX
+        ld      a, (ix+CURY)
+        or      a
+        jr      z, .free
+        dec     c
+        jp      p, .find
+        ret
+.free:  ld      a, c
+        ld      (slot_index), a
+        xor     a
+        ld      (ix+YFRAC), a
+        ld      (ix+XFRAC), a
+        ld      a, (la_silo)
+        ld      e, a
+        ld      d, 0
+        ld      hl, abm_silo_x_tbl
+        add     hl, de
+        ld      a, (hl)
+        ld      (ix+STARTX), a
+        ld      (ix+CURX), a
+        ld      a, $18
+        ld      (ix+STARTY), a
+        ld      (ix+CURY), a
+        ld      a, (cross_xc)
+        ld      (ix+TARGX), a
+        ld      a, (cross_yc)
+        ld      (ix+TARGY), a
+        call    DrawTargetX
+        call    DoMissilePath
+        ld      a, (la_silo)
+        ld      e, a
+        ld      d, 0
+        ld      hl, abms_left
+        add     hl, de
+        ld      a, (play_mode_flag)
+        or      a
+        jr      z, .skip1
+        ld      a, (hl)
+        cp      4
+        jr      nz, .not4
+        push    hl
+        ld      a, (la_silo)
+        call    PrintLauncherLow
+        pop     hl
+        ld      a, SFX_SILO_LOW
+        jr      .snd
+.not4:  ld      a, SFX_ABM_LAUNCH
+.snd:   push    hl
+        call    StartSfx
+        pop     hl
+.skip1: dec     (hl)
+        jr      nz, .skip2
+        ld      a, (play_mode_flag)
+        or      a
+        jr      z, .skip2
+        ld      a, (la_silo)
+        call    PrintLauncherOut
+.skip2: ld      a, (la_silo)
+        jp      EraseAmmo
+
+;=============================================================================
+; ICBMs / smartbombs
+;=============================================================================
+UpdateIcbms:
+        ld      a, (icbm_move_ctr + 1)
+        or      a
+        jr      z, .atzero
+        dec     a
+        ld      (icbm_move_ctr + 1), a
+        ret
+.atzero:
+        ld      hl, (icbm_move_ctr)
+        ld      de, (icbm_move_delay)
+        add     hl, de
+        ld      (icbm_move_ctr), hl
+        ld      a, 7
+        ld      (incoming_ctr), a
+        ld      a, $ff
+        ld      (incoming_min_y), a
+        ld      (mirv_slot), a
+        xor     a
+        ld      (num_live_icbms), a
+        ld      (num_live_bombs), a
+        ld      (incoming_max_y), a
+.loop:  ld      a, (incoming_ctr)
+        add     a, 8
+        ld      (slot_index), a
+        SETIX
+        ld      a, (ix+CURY)
+        or      a
+        jr      z, .next
+        ld      hl, incoming_min_y
+        cp      (hl)
+        jr      nc, .nlow
+        ld      (hl), a
+.nlow:  ld      hl, incoming_max_y
+        cp      (hl)
+        jr      c, .nge
+        ld      (hl), a
+.nge:   ld      hl, play_mode_flag
+        and     (hl)
+        call    DoMoveInc
+.next:  ld      hl, incoming_ctr
+        dec     (hl)
+        jp      p, .loop
+        ld      a, (num_explosions)
+        cp      12
+        ret     c
+        ld      a, $ff
+        ld      (mirv_slot), a
+        ret
+
+; DoMoveInc - A = y used for the MIRV test; incoming_ctr = ICBM index,
+; slot_index = missile slot (8-15), IX set
+DoMoveInc:
+        ld      (dmi_y), a
+        call    IsBombSlot
+        jr      nz, .bomb
+        ld      a, (dmi_y)
+        cp      128
+        jr      c, .notmirv
+        cp      160
+        jr      nc, .notmirv
+        ld      a, (incoming_ctr)
+        ld      (mirv_slot), a
+.notmirv:
+        call    DrawMslTrail
+        call    MoveMissile
+        jr      .chk
+.bomb:  call    EraseSmartBomb
+        call    MoveSmartBomb
+.chk:   jr      nc, .noexpl
+        call    IsBombSlot
+        jr      z, .icbm
+        call    DisableBombSound
+        jr      .expl
+.icbm:  call    EraseTrail
+.expl:  call    CreateExplosion
+        jp      CheckGroundHit
+.noexpl:
+        call    IsBombSlot
+        jr      nz, .cbomb
+        call    DrawMslHead
+        ld      hl, num_live_icbms
+        inc     (hl)
+        ret
+.cbomb: call    DrawSmartBomb
+        ld      hl, num_live_bombs
+        inc     (hl)
+        ret
+
+; IsBombSlot - NZ if ICBM index incoming_ctr is a smartbomb. Keeps carry.
+IsBombSlot:
+        push    hl
+        push    bc
+        ld      a, (incoming_ctr)
+        ld      c, a
+        ld      b, 0
+        ld      hl, single_bits
+        add     hl, bc
+        ld      a, (smartbomb_mask)
+        and     (hl)
+        pop     bc
+        pop     hl
+        ret
+
+
+;=============================================================================
+; ABMs
+;=============================================================================
+UpdateAbms:
+        xor     a
+        ld      (active_abm_count), a
+        ld      a, 7
+        ld      (ua_slot), a
+.abm:   ld      a, (ua_slot)
+        ld      (slot_index), a
+        SETIX
+        ld      a, (ix+CURY)
+        or      a
+        jr      z, .next
+        ld      b, 2
+        ld      a, (ix+STARTX)
+        cp      $7b
+        jr      nz, .slow
+        ld      b, 6
+.slow:  ld      a, b
+        ld      (ua_ctr), a
+.step:  call    DrawMslTrail
+        call    MoveMissile
+        jr      nc, .moving
+        call    EraseTargetX
+        call    EraseTrail
+        call    CreateExplosion
+        xor     a
+        ld      (ua_ctr), a
+.moving:
+        ld      a, (ua_slot)
+        SETIX
+        ld      hl, ua_ctr
+        dec     (hl)
+        jp      p, .step
+        ld      a, (ix+CURY)
+        or      a
+        jr      z, .next
+        call    DrawMslHead
+        ld      hl, active_abm_count
+        inc     (hl)
+.next:  ld      hl, ua_slot
+        dec     (hl)
+        jp      p, .abm
+        ret
+
+; MoveMissile - slot_index; returns carry set if the target was reached.
+MoveMissile:
+        ld      a, (slot_index)
+        SETIX
+        ld      a, (ix+XFRAC)
+        add     a, (ix+INCXF)
+        ld      (ix+XFRAC), a
+        ld      a, (ix+CURX)
+        adc     a, (ix+INCXI)
+        ld      (ix+CURX), a
+        ld      a, (ix+YFRAC)
+        add     a, (ix+INCYF)
+        ld      (ix+YFRAC), a
+        ld      a, (ix+CURY)
+        adc     a, (ix+INCYI)
+        ld      (ix+CURY), a
+        cp      (ix+TARGY)
+        jr      z, .yeq
+        ld      a, (ix+INCYI)
+        jr      c, .ylt
+        or      a                       ; cur > targ: passed if moving up
+        jp      p, .passed
+        jr      .yeq
+.ylt:   or      a                       ; cur < targ: passed if moving down
+        jp      m, .passed
+.yeq:   ld      a, (ix+CURX)
+        cp      (ix+TARGX)
+        jr      z, .going
+        ld      a, (ix+INCXI)
+        jr      c, .xlt
+        or      a
+        jp      p, .passed
+        jr      .going
+.xlt:   or      a
+        jp      m, .passed
+.going: or      a
+        ret
+.passed:
+        scf
+        ret
+
+;=============================================================================
+; Explosions and collisions
+;=============================================================================
+UpdateExplosions:
+        ld      a, (exp_seq_index)
+        dec     a
+        jp      p, .ge0
+        ld      a, 4
+.ge0:   ld      (exp_seq_index), a
+        ld      a, (num_explosions)
+        or      a
+        jr      nz, .some
+        xor     a
+        ld      (ground_flash), a
+        ret
+.some:  ld      a, (exp_seq_index)
+        ld      e, a
+        ld      d, 0
+        ld      hl, expl_set_tbl
+        add     hl, de
+        ld      a, (hl)
+        ld      (ue_idx), a
+        dec     hl
+        ld      a, (hl)
+        ld      (ue_end), a
+.loop:  ld      a, (ue_idx)
+        SETIX
+        ld      a, (ix+EXPY)
+        or      a
+        jr      z, .next
+        ld      (ex_y), a
+        inc     (ix+EXPRAD)
+        ld      a, (ix+EXPRAD)
+        and     $7f
+        cp      $1b
+        jr      c, .draw
+        ld      a, (ix+EXPRAD)
+        or      a
+        ld      hl, num_expl_icbms
+        jp      m, .wasicbm
+        ld      hl, num_expl_abms
+.wasicbm:
+        dec     (hl)
+        ld      hl, num_explosions
+        dec     (hl)
+        ld      (ix+EXPY), 0
+        jr      .next
+.draw:  ld      e, a
+        ld      d, 0
+        ld      hl, expl_radii_tbl
+        add     hl, de
+        ld      a, (ix+EXPX)
+        ld      (ex_x), a
+        ld      a, (hl)
+        ld      (ex_r0), a
+        inc     hl
+        ld      a, (hl)
+        ld      (ex_r1), a
+        ld      (cc_radius), a
+        call    DrawExplosion
+        call    CheckCollision
+.next:  ld      hl, ue_idx
+        dec     (hl)
+        ld      a, (ue_end)
+        cp      (hl)
+        jr      nz, .loop
+        ; ground explosions flash the near-city colour (TVC palette limit)
+        call    CheckGroundFlash
+        ret
+
+expl_set_prev:  db $ff
+expl_set_tbl:   db $03, $07, $0b, $0f, $13
+expl_radii_tbl: db $00,$00,$02,$03,$04,$05,$06,$07,$08,$09,$0a,$0b,$0c,$0d
+                db $0d,$0c,$0b,$0a,$09,$08,$07,$06,$05,$04,$03,$02,$01,$00,$00
+
+; CheckGroundFlash - ground_flash = 1 while an explosion reaches the
+; ground palette band
+CheckGroundFlash:
+        ld      b, 0
+        ld      c, 19
+.lp:    ld      a, c
+        SETIX
+        ld      a, (ix+EXPY)
+        or      a
+        jr      z, .nx
+        cp      SPLIT_ARCY + 13
+        jr      nc, .nx
+        inc     b
+.nx:    dec     c
+        jp      p, .lp
+        ld      a, b
+        ld      (ground_flash), a
+        ret
+
+; CheckCollision - explosion at (ex_x, ex_y), radius cc_radius
+CheckCollision:
+        ld      a, (ex_y)
+        cp      33
+        ret     c
+        ld      a, 8
+        ld      (cc_unit), a
+.unit:  ld      a, (cc_unit)
+        add     a, 8
+        SETIX
+        ld      a, (ix+CURY)
+        or      a
+        jr      z, .next
+        ld      a, (cc_unit)
+        cp      8
+        ld      b, 6
+        jr      z, .size
+        ld      c, a
+        ld      b, 0
+        ld      hl, single_bits
+        add     hl, bc
+        ld      a, (smartbomb_mask)
+        and     (hl)
+        ld      b, 1
+        jr      z, .size
+        ld      b, 3
+.size:  ld      a, (cc_radius)
+        add     a, b
+        ld      (cd_dist), a
+        ld      a, (ix+CURX)
+        ld      (cd_x2), a
+        ld      a, (ix+CURY)
+        ld      (cd_y2), a
+        call    CheckDist
+        jr      nc, .next
+        ; hit
+        ld      a, (cc_unit)
+        add     a, 8
+        ld      (slot_index), a
+        ld      a, (mirv_slot)
+        ld      b, a
+        ld      a, (cc_unit)
+        cp      b
+        jr      nz, .nmirv
+        ld      a, $ff
+        ld      (mirv_slot), a
+.nmirv: ld      a, (cc_unit)
+        cp      8
+        jr      c, .nfl
+        call    FlierHit
+        jr      .prep
+.nfl:   ld      (incoming_ctr), a
+        call    IsBombSlot
+        jr      nz, .bomb
+        call    IcbmHit
+        jr      .prep
+.bomb:  call    SmartBombHit
+.prep:  call    CreateExplosion
+.next:  ld      hl, cc_unit
+        dec     (hl)
+        jp      p, .unit
+        ret
+
+FlierHit:
+        call    DisableFlierSound
+        xor     a
+        ld      (flier_fire_ctr), a
+        ld      (flier_charge_ctr), a
+        ld      b, 3
+        jr      AddToScore
+IcbmHit:
+        ld      hl, num_live_icbms
+        dec     (hl)
+        call    UpdateTargetSet
+        call    EraseTrail
+        ld      a, (slot_index)
+        SETIX
+        ld      a, (ix+CURY)
+        cp      33
+        ret     c
+        ld      b, 0
+        jr      AddToScore
+SmartBombHit:
+        ld      hl, num_live_bombs
+        dec     (hl)
+        call    UpdateTargetSet
+        call    DisableBombSound
+        ld      b, 4
+AddToScore:
+        call    SetBaseScoreX
+        call    AddBcdToScore
+        ld      a, SFX_EXPLOSION
+        jp      StartSfx
+
+; UpdateTargetSet - clear the target flag of the destroyed ICBM's target if
+; no other ICBM aims there
+UpdateTargetSet:
+        ld      a, (slot_index)
+        SETIX
+        ld      a, (ix+TARGX)
+        ld      (ix+TARGX), 0
+        ld      c, a
+        ld      b, 7
+.chk:   ld      a, b
+        add     a, 8
+        SETIX
+        ld      a, (ix+TARGX)
+        cp      c
+        ret     z
+        dec     b
+        jp      p, .chk
+        ld      b, 9
+        ld      hl, city_x_tbl + 9
+.find:  dec     hl
+        dec     b
+        ret     m
+        ld      a, (hl)
+        cp      c
+        jr      nz, .find
+        ld      a, b
+        ld      c, 0
+        jp      UpdateTargetFlag
+
+; CheckGroundHit - slot_index = exploding ICBM/bomb slot
+CheckGroundHit:
+        ld      a, (slot_index)
+        SETIX
+        ld      c, (ix+TARGX)
+        ld      b, 9
+        ld      hl, city_x_tbl + 9
+.find:  dec     hl
+        dec     b
+        ret     m
+        ld      a, (hl)
+        cp      c
+        jr      nz, .find
+        ld      a, b
+        ld      (cg_idx), a
+        ld      c, 0
+        call    UpdateTargetFlag
+        ld      a, (cg_idx)
+        cp      6
+        jr      c, .city
+        sub     6
+        ld      (cg_silo), a
+        ld      e, a
+        ld      d, 0
+        ld      hl, abms_left
+        add     hl, de
+        ld      (hl), 0
+        ld      hl, single_bits
+        add     hl, de
+        ld      a, (hl)
+        xor     %11100000
+        ld      hl, live_silo_mask
+        and     (hl)
+        cp      (hl)
+        ret     z
+        ld      (hl), a
+        ld      a, SFX_EXPLOSION
+        call    StartSfx
+        ld      a, (cg_silo)
+        jp      PrintLauncherOut
+.city:  ld      e, a
+        ld      d, 0
+        ld      hl, single_bits
+        add     hl, de
+        ld      a, (hl)
+        xor     %11111100
+        ld      b, a
+        ld      a, (cur_plyr_num)
+        ld      e, a
+        ld      hl, live_city_mask
+        add     hl, de
+        ld      a, b
+        and     (hl)
+        cp      (hl)
+        ret     z
+        ld      (hl), a
+        ld      hl, num_cities
+        add     hl, de
+        ld      a, (hl)
+        or      a
+        jr      z, .zero
+        dec     (hl)
+.zero:  ld      hl, cities_destroyed
+        inc     (hl)
+        ld      a, SFX_EXPLOSION
+        jp      StartSfx
+
+;=============================================================================
+; Attack generation
+;=============================================================================
+LaunchAttacks:
+        ld      a, (wave_icbm_count)
+        ld      hl, wave_sbomb_count
+        or      (hl)
+        ret     z
+        ld      a, (wave_num)
+        add     a, a
+        ld      b, a
+        ld      a, 202
+        sub     b
+        cp      180
+        jr      nc, .ge180
+        ld      a, 180
+.ge180: ld      hl, incoming_max_y
+        cp      (hl)
+        ret     c
+        ; attacks we may create: 7 - flier - exploding ICBMs - live ICBMs/bombs
+        ld      a, (flier_cur_y)
+        or      a
+        ld      a, 7
+        jr      z, .nf
+        dec     a
+.nf:    ld      hl, num_expl_icbms
+        sub     (hl)
+        ld      hl, num_live_icbms
+        sub     (hl)
+        ld      hl, num_live_bombs
+        sub     (hl)
+        ret     m
+        ld      (atk_create_ctr), a
+        add     a, 12
+        ld      hl, num_expl_abms
+        sub     (hl)
+        ld      hl, active_abm_count
+        sub     (hl)
+        ret     m
+        ld      hl, atk_create_ctr
+        cp      (hl)
+        jr      nc, .keep
+        ld      (hl), a
+.keep:  call    CheckCreateFlier
+        ld      a, (atk_create_ctr)
+        or      a
+        ret     m
+        ld      a, (wave_sbomb_count)
+        or      a
+        jp      z, LaunchIcbms
+        ld      a, (num_live_bombs)
+        cp      3
+        jp      nc, LaunchIcbms
+        ld      hl, num_live_icbms
+        add     a, (hl)
+        cp      5
+        ret     nc
+        ld      a, (wave_icbm_count)
+        or      a
+        jp      z, CreateSmartBomb
+        call    Rnd
+        and     3
+        jp      nz, LaunchIcbms
+        jp      CreateSmartBomb
+
+LaunchIcbms:
+        ld      b, $ff
+        ld      a, (wave_icbm_count)
+        or      a
+        jr      z, .setatk
+        ld      a, (flier_cur_y)
+        or      a
+        ld      a, 7
+        jr      z, .nf
+        dec     a
+.nf:    ld      hl, num_live_bombs
+        sub     (hl)
+        sub     (hl)
+        ld      hl, num_live_icbms
+        sub     (hl)
+        jp      m, .setatk
+        inc     a
+        cp      4
+        jr      c, .lt4
+        ld      a, 4
+.lt4:   ld      hl, wave_icbm_count
+        cp      (hl)
+        jr      c, .ltw
+        ld      a, (hl)
+.ltw:   ld      hl, atk_create_ctr
+        inc     (hl)
+        cp      (hl)
+        jr      c, .lta
+        ld      a, (hl)
+.lta:   dec     a
+        ld      b, a
+.setatk:
+        ld      a, b
+        ld      (atk_create_ctr), a
+        or      a
+        ret     m
+        ; can the flier fire?
+        ld      a, (wave_num)
+        cp      2
+        jr      c, .noflier
+        ld      a, (flier_cur_y)
+        or      a
+        jr      z, .noflier
+        ld      a, (flier_fire_delay)
+        ld      b, a
+        ld      a, (flier_fire_ctr)
+        cp      b
+        jr      c, .noflier
+        ld      a, (plane_cur_x)
+        cp      48
+        jr      c, .noflier
+        cp      208
+        jr      nc, .noflier
+        xor     a
+        ld      (flier_fire_ctr), a
+        ld      a, 8
+        jp      SplitMirv
+.noflier:
+        ld      a, (mirv_slot)
+        or      a
+        jp      p, SplitMirv
+CreateIcbms:
+        call    DoCreateIcbm
+        ld      hl, atk_create_ctr
+        dec     (hl)
+        jp      p, CreateIcbms
+        ret
+
+; FindFreeIcbmSlot - slot_index = free ICBM index 0-7, or $ff (and Z clear
+; ... caller tests bit 7)
+FindFreeIcbmSlot:
+        ld      a, $ff
+        ld      (slot_index), a
+        ld      c, 7
+.lp:    ld      a, c
+        add     a, 8
+        SETIX
+        ld      a, (ix+CURY)
+        or      a
+        jr      nz, .used
+        ld      a, c
+        ld      (slot_index), a
+.used:  dec     c
+        jp      p, .lp
+        ret
+
+DoCreateIcbm:
+        call    FindFreeIcbmSlot
+        ld      a, (slot_index)
+        or      a
+        ret     m
+        add     a, 8
+        SETIX
+        ld      a, 222
+        ld      (ix+CURY), a
+        ld      (ix+STARTY), a
+.rnd:   call    Rnd
+        ld      c, a
+        ld      b, 8
+.dup:   ld      a, b
+        add     a, 7
+        SETIX
+        ld      a, (ix+STARTX)
+        cp      c
+        jr      z, .rnd
+        djnz    .dup
+        ld      a, (slot_index)
+        add     a, 8
+        SETIX
+        ld      (ix+STARTX), c
+        ld      (ix+CURX), c
+        call    SetIcbmTarget
+        ld      a, $ff
+        ld      (incoming_max_y), a
+        ret
+
+CreateSmartBomb:
+        call    DoCreateIcbm
+        ld      a, (slot_index)
+        or      a
+        ret     m
+        call    EnableBombSound
+        ld      hl, num_live_bombs
+        inc     (hl)
+        ld      hl, wave_sbomb_count
+        dec     (hl)
+        ld      hl, wave_icbm_count
+        inc     (hl)
+        ld      hl, num_live_icbms
+        dec     (hl)
+        ld      a, (slot_index)
+        sub     8
+        ld      e, a
+        ld      d, 0
+        ld      hl, single_bits
+        add     hl, de
+        ld      a, (smartbomb_mask)
+        or      (hl)
+        ld      (smartbomb_mask), a
+        ret
+
+; SplitMirv - A = source ICBM index (0-7) or 8 for the flier
+SplitMirv:
+        ld      (sm_src), a
+        ld      a, (atk_create_ctr)
+        cp      2
+        jr      c, .lt2
+        ld      a, 2
+        ld      (atk_create_ctr), a
+.lt2:
+.loop:  call    FindFreeIcbmSlot
+        ld      a, (slot_index)
+        or      a
+        ret     m
+        ld      a, (sm_src)
+        add     a, 8
+        SETIX
+        ld      b, (ix+CURX)
+        ld      c, (ix+CURY)
+        ld      a, (slot_index)
+        add     a, 8
+        SETIX
+        ld      (ix+CURX), b
+        ld      (ix+STARTX), b
+        ld      (ix+CURY), c
+        ld      (ix+STARTY), c
+        call    SetIcbmTarget
+        ld      hl, atk_create_ctr
+        dec     (hl)
+        jp      p, .loop
+        ret
+
+; SetIcbmTarget - slot_index = ICBM index 0-7. Picks a city / silo.
+SetIcbmTarget:
+        ld      a, (cur_plyr_num)
+        ld      e, a
+        ld      d, 0
+        ld      hl, live_city_mask
+        add     hl, de
+        ld      b, (hl)                 ; live cities
+        ld      a, (city_targ_flags)
+        xor     b
+        and     b
+        ld      (untarg_city), a
+        ld      a, (live_silo_mask)
+        ld      c, a
+        ld      a, (silo_targ_flags)
+        xor     c
+        and     c
+        ld      (untarg_silo), a
+        ; destroyed this wave + targeted live cities >= 3 -> aim at a silo
+        ld      a, (cities_destroyed)
+        ld      c, a
+        ld      a, (city_targ_flags)
+        and     b
+.cnt:   or      a
+        jr      z, .cdone
+        add     a, a
+        jr      nc, .cnt
+        inc     c
+        jr      .cnt
+.cdone: ld      a, c
+        cp      3
+        jr      nc, .aimsilo
+        ld      a, (untarg_city)
+        or      a
+        jr      z, .rndsilo
+        ld      c, 0
+        call    PickRndBit
+        jr      .settarget
+.rndsilo:
+        ld      a, (untarg_silo)
+        or      a
+        jr      z, .rndany
+        ld      c, 6
+        call    PickRndBit
+        jr      .settarget
+.rndany:
+        call    GetRnd9
+        jr      .settarget
+.aimsilo:
+        ld      a, (untarg_silo)
+        or      a
+        jr      z, .double
+        ld      c, 6
+        call    PickRndBit
+        jr      .settarget
+.double:
+        ld      a, (untarg_city)        ; PickRndTargCity
+        cpl
+        ld      c, 0
+        call    PickRndBit
+.settarget:                             ; C = target 0-8
+        ld      a, c
+        ld      (st_targ), a
+        ld      c, $ff
+        call    UpdateTargetFlag
+        ld      a, (slot_index)
+        add     a, 8
+        SETIX
+        ld      a, (st_targ)
+        ld      e, a
+        ld      d, 0
+        ld      hl, city_x_tbl
+        add     hl, de
+        ld      a, (hl)
+        ld      (ix+TARGX), a
+        ld      hl, city_y_tbl
+        add     hl, de
+        ld      a, (hl)
+        ld      (ix+TARGY), a
+        xor     a
+        ld      (ix+XFRAC), a
+        ld      (ix+YFRAC), a
+        ld      a, (slot_index)
+        ld      e, a
+        ld      hl, single_bits
+        add     hl, de
+        ld      a, (hl)
+        cpl
+        ld      hl, smartbomb_mask
+        and     (hl)
+        ld      (hl), a
+        ; CalcIcbmPath
+        ld      a, (slot_index)
+        add     a, 8
+        ld      (slot_index), a
+        call    DoMissilePath
+        ld      hl, wave_icbm_count
+        dec     (hl)
+        ld      hl, num_live_icbms
+        inc     (hl)
+        ret
+
+; GetRnd9 - C = 0..8
+GetRnd9:
+        call    Rnd
+        srl     a
+        and     7
+        ld      c, a
+        ret     nc
+        inc     c
+        ret
+
+; PickRndBit - A = bit mask (not 0), C = base -> C = base + chosen bit no.
+; (bit 7 = 0, bit 6 = 1, ...)
+PickRndBit:
+        ld      (prb_mask), a
+        ld      b, 0
+.cnt:   or      a
+        jr      z, .cdone
+        add     a, a
+        jr      nc, .cnt
+        inc     b
+        jr      .cnt
+.cdone: ld      a, b
+        ld      (prb_n), a
+        ld      e, b
+        ld      d, 0
+        ld      hl, prb_masks - 1
+        add     hl, de
+.rl:    push    hl
+        call    Rnd
+        pop     hl
+        and     (hl)
+        ld      b, a
+        ld      a, (prb_n)
+        ld      e, a
+        ld      a, b
+        cp      e
+        jr      nc, .rl
+        ld      b, a                    ; b = index among set bits
+        ld      a, (prb_mask)
+        dec     c
+.find:  add     a, a
+        inc     c
+        jr      nc, .find
+        dec     b
+        jp      p, .find
+        ret
+prb_masks:      db $00,$01,$03,$03,$07,$07,$07,$07
+
+; UpdateTargetFlag - A = target 0-8, C bit 7 = set (else clear)
+UpdateTargetFlag:
+        ld      hl, city_targ_flags
+        cp      6
+        jr      c, .city
+        sub     6
+        ld      hl, silo_targ_flags
+.city:  ld      e, a
+        ld      d, 0
+        push    hl
+        ld      hl, single_bits
+        add     hl, de
+        ld      b, (hl)
+        pop     hl
+        ld      a, b
+        cpl
+        and     (hl)
+        bit     7, c
+        jr      z, .clr
+        or      b
+.clr:   ld      (hl), a
+        ret
+
+; CreateExplosion - for the thing in slot_index (0-15, or 16 = flier)
+CreateExplosion:
+        ld      a, (slot_index)
+        SETIX
+        ld      a, (ix+CURY)
+        cp      210
+        jr      nc, .retire
+        ld      b, (ix+CURX)
+        ld      c, a
+        ld      a, (next_expl_slot)
+        ld      e, a
+        dec     a
+        jp      p, .ok
+        ld      a, 19
+.ok:    ld      (next_expl_slot), a
+        ld      hl, num_explosions
+        inc     (hl)
+        push    ix
+        ld      a, e
+        SETIX
+        ld      (ix+EXPX), b
+        ld      (ix+EXPY), c
+        ld      a, (slot_index)
+        cp      8
+        jr      c, .abm
+        ld      hl, num_expl_icbms
+        inc     (hl)
+        ld      a, $80
+        jr      .setr
+.abm:   ld      hl, num_expl_abms
+        inc     (hl)
+        xor     a
+.setr:  ld      (ix+EXPRAD), a
+        pop     ix
+.retire:
+        xor     a
+        ld      (ix+CURY), a
+        ld      (ix+CURX), a
+        ret
+
+; CheckDist - (ex_x, ex_y) vs (cd_x2, cd_y2), distance cd_dist.
+;   carry set = closer than cd_dist (collision)
+CheckDist:
+        ld      a, (ex_y)
+        ld      b, a
+        ld      a, (cd_y2)
+        sub     b
+        jr      nc, .dy
+        neg
+.dy:    ld      hl, cd_dist
+        cp      (hl)
+        ret     nc
+        ld      d, a                    ; dy
+        ld      a, (ex_x)
+        ld      b, a
+        ld      a, (cd_x2)
+        sub     b
+        jr      nc, .dx
+        neg
+.dx:    cp      (hl)
+        ret     nc
+        ld      e, a                    ; dx
+        cp      d
+        jr      nc, .xbig
+        ld      b, a                    ; small = dx, large = dy
+        ld      c, d
+        jr      .calc
+.xbig:  ld      b, d                    ; small = dy, large = dx
+        ld      c, e
+.calc:  ld      a, b
+        srl     a
+        add     a, b
+        rra
+        srl     a
+        add     a, c
+        jr      c, .far
+        cp      (hl)
+        ret
+.far:   or      a
+        ret
+
+; DoMissilePath - slot_index: set up the 8.8 increments toward the target
+DoMissilePath:
+        ld      a, (slot_index)
+        SETIX
+        ld      a, (ix+TARGY)
+        sub     (ix+CURY)
+        jr      nc, .dy
+        neg
+.dy:    ld      (deltaY), a
+        ld      a, (ix+TARGX)
+        sub     (ix+CURX)
+        jr      nc, .dx
+        neg
+.dx:    ld      (deltaX), a
+        ld      b, a
+        ld      a, (deltaY)
+        ld      c, a
+        ld      a, b
+        cp      c
+        jr      nc, .xbig
+        ld      d, b                    ; small
+        ld      e, c                    ; big
+        jr      .len
+.xbig:  ld      d, c
+        ld      e, b
+.len:   ld      a, d
+        srl     a
+        add     a, d
+        rra
+        srl     a
+        add     a, e
+        jr      nc, .nov
+        ld      a, $ff
+.nov:   ld      (mp_dist), a
+        ld      c, a
+        ld      a, (deltaY)
+        call    Divide8_8
+        ld      (ix+INCYI), h
+        ld      (ix+INCYF), l
+        ld      a, (mp_dist)
+        ld      c, a
+        ld      a, (deltaX)
+        call    Divide8_8
+        ld      (ix+INCXI), h
+        ld      (ix+INCXF), l
+        ld      a, (ix+TARGY)
+        cp      (ix+CURY)
+        jr      nc, .yok
+        ld      h, (ix+INCYI)
+        ld      l, (ix+INCYF)
+        call    NegHL
+        ld      (ix+INCYI), h
+        ld      (ix+INCYF), l
+.yok:   ld      a, (ix+TARGX)
+        cp      (ix+CURX)
+        ret     nc
+        ld      h, (ix+INCXI)
+        ld      l, (ix+INCXF)
+        call    NegHL
+        ld      (ix+INCXI), h
+        ld      (ix+INCXF), l
+        ret
+
+NegHL:
+        xor     a
+        sub     l
+        ld      l, a
+        sbc     a, a
+        sub     h
+        ld      h, a
+        ret
+
+; Divide8_8 - A / C -> HL = 8.8 quotient (H = int, L = frac)
+Divide8_8:
+        ld      h, a
+        ld      l, 0
+        xor     a
+        ld      b, 16
+.lp:    add     hl, hl
+        rla
+        jr      c, .sub
+        cp      c
+        jr      c, .ns
+.sub:   sub     c
+        inc     l
+.ns:    djnz    .lp
+        ld      (result_int), hl
+        ret
+
+;=============================================================================
+; End of wave checks
+;=============================================================================
+CheckWaveDone:
+        ld      a, (abms_left)
+        ld      hl, abms_left + 1
+        or      (hl)
+        inc     hl
+        or      (hl)
+        ld      (have_abms), a
+        jr      nz, .fighting
+        ld      a, (cur_plyr_num)
+        ld      e, a
+        ld      d, 0
+        ld      hl, live_city_mask
+        add     hl, de
+        ld      a, (hl)
+        or      a
+        jr      z, .mercy
+        ld      a, (cities_destroyed)
+        cp      3
+        jr      c, .fighting
+.mercy: xor     a
+        ld      (flier_fire_ctr), a
+        ld      (wave_icbm_count), a
+        ld      (wave_sbomb_count), a
+        ld      a, (flier_cur_y)
+        ld      hl, active_abm_count
+        or      (hl)
+        ld      hl, num_explosions
+        or      (hl)
+        jr      nz, .fighting
+        ld      a, FN_END_WAVE
+        ld      (func_index), a
+.fighting:
+        ld      a, (active_abm_count)
+        ld      hl, num_explosions
+        or      (hl)
+        ld      hl, have_abms
+        or      (hl)
+        jr      nz, .slow
+        ld      a, $ff
+        ld      (full_speed_flag), a
+.slow:  ld      a, (full_speed_flag)
+        or      a
+        jr      z, .busy
+        xor     a
+        ld      (flier_move_ctr), a
+        ld      (icbm_move_ctr + 1), a
+        ld      (icbm_move_delay + 1), a
+        ld      (icbm_move_delay), a
+        call    HideCrosshairs
+.busy:  ld      a, (wave_icbm_count)
+        ld      hl, active_abm_count
+        or      (hl)
+        ld      hl, wave_sbomb_count
+        or      (hl)
+        ld      hl, num_live_icbms
+        or      (hl)
+        ld      hl, num_live_bombs
+        or      (hl)
+        ld      hl, flier_cur_y
+        or      (hl)
+        ld      hl, num_explosions
+        or      (hl)
+        ret     nz
+        ld      a, FN_END_WAVE
+        ld      (func_index), a
+        ret
+
+;=============================================================================
+; Fliers (planes and satellites)
+;=============================================================================
+CheckCreateFlier:
+        ld      a, (wave_icbm_count)
+        or      a
+        ret     z
+        ld      a, (flier_cur_y)
+        or      a
+        ret     nz
+        ld      a, (wave_num)
+        cp      2
+        ret     c
+        ld      a, (flier_charge_int)
+        ld      b, a
+        ld      a, (flier_charge_ctr)
+        cp      b
+        ret     c
+        xor     a
+        ld      (flier_move_ctr), a
+        ld      (flier_fire_ctr), a
+        call    Rnd
+        ld      b, 0
+        or      a
+        jp      p, .right
+        dec     b
+.right: ld      c, a
+        ld      a, b
+        ld      (flier_move_dir), a
+        ld      (plane_cur_x), a
+        ld      a, c
+        and     1
+        ld      (flier_type), a
+        call    Rnd
+        srl     a
+        srl     a
+        srl     a
+        add     a, 100
+        ld      c, a
+        ld      a, (wave_num)
+        cp      6
+        jr      nc, .ge6
+        ld      a, c
+        add     a, 32
+        ld      c, a
+        ld      a, (wave_num)
+.ge6:   cp      4
+        jr      nc, .ge4
+        ld      a, c
+        add     a, 16
+        ld      c, a
+.ge4:   ld      a, c
+        ld      (flier_cur_y), a
+        call    EnableFlierSound
+        ld      hl, atk_create_ctr
+        dec     (hl)
+        ret
+
+UpdateFlier:
+        ld      hl, flier_charge_ctr
+        inc     (hl)
+        jr      nz, .nz
+        dec     (hl)
+.nz:    ld      a, (flier_cur_y)
+        or      a
+        ret     z
+        ld      hl, flier_move_ctr
+        dec     (hl)
+        ret     p
+        ld      hl, flier_fire_ctr
+        inc     (hl)
+        ld      a, (flier_type)
+        ld      e, a
+        ld      d, 0
+        ld      hl, flier_move_freq
+        add     hl, de
+        ld      a, (hl)
+        ld      (flier_move_ctr), a
+        call    DrawFlier
+        jr      nz, .vis
+        xor     a
+        ld      (flier_cur_y), a
+        ld      (flier_fire_ctr), a
+        ld      (flier_charge_ctr), a
+        jp      DisableFlierSound
+.vis:   ld      (plane_cur_x), a
+        ret
+
+flier_move_freq: db 1, 2
+
+; DrawFlier - moves the flier one pixel and "smears" its shape.
+;   returns A = new x, Z set if it reached a screen edge
+DrawFlier:
+        ld      a, (plane_cur_x)
+        ld      b, a
+        ld      a, (flier_move_dir)
+        or      a
+        jp      m, .left
+        inc     b
+        jr      .moved
+.left:  dec     b
+.moved: ld      a, b
+        ld      (df_x), a
+        ld      a, (flier_type)
+        ld      e, a
+        ld      d, 0
+        ld      hl, flier_chunk_start
+        add     hl, de
+        ld      a, (hl)
+        ld      (df_chunk), a
+.chunk: ld      a, (df_chunk)
+        ld      e, a
+        ld      d, 0
+        ld      hl, flier_data_len
+        add     hl, de
+        ld      a, (hl)
+        ld      (df_cnt), a
+        ld      hl, flier_colors
+        add     hl, de
+        ld      a, (hl)
+        ld      (df_col), a
+        ld      hl, flier_horz_min
+        add     hl, de
+        ld      a, (hl)
+        ld      (df_min), a
+        ld      hl, flier_horz_max
+        add     hl, de
+        ld      a, (hl)
+        ld      (df_max), a
+        ld      hl, flier_data_offs
+        add     hl, de
+        ld      a, (hl)
+        ld      (df_off), a
+.pix:   ld      a, (df_off)
+        ld      e, a
+        ld      d, 0
+        ld      hl, flier_vert_off
+        add     hl, de
+        ld      a, (flier_cur_y)
+        add     a, (hl)
+        ld      c, a
+        ld      hl, flier_horz_off
+        add     hl, de
+        ld      a, (flier_move_dir)
+        xor     (hl)
+        ld      d, a                    ; offset (negated if moving left)
+        ld      a, (df_x)
+        ld      e, a
+        bit     7, d
+        jr      z, .posoff
+        ld      a, d
+        add     a, e
+        cp      e
+        jr      nc, .skip               ; wrapped
+        jr      .edge
+.posoff:
+        ld      a, d
+        add     a, e
+        cp      e
+        jr      c, .skip
+.edge:  ld      b, a
+        ld      a, (df_min)
+        ld      e, a
+        ld      a, b
+        cp      e
+        jr      c, .skip
+        ld      a, (df_max)
+        ld      e, a
+        ld      a, b
+        cp      e
+        jr      nc, .skip
+        ld      a, (df_col)
+        call    PlotA
+.skip:  ld      hl, df_off
+        inc     (hl)
+        ld      hl, df_cnt
+        dec     (hl)
+        jp      p, .pix
+        ld      a, (df_chunk)
+        ld      e, a
+        ld      d, 0
+        dec     a
+        ld      (df_chunk), a
+        ld      hl, flier_stop_flag
+        add     hl, de
+        ld      a, (hl)
+        or      a
+        jp      p, .chunk
+        ld      a, (df_x)
+        or      a
+        ret     z
+        cp      $ff
+        ret
+
+flier_chunk_start: db 3, 5
+flier_data_offs:   db $00,$17,$2c,$30,$36,$43
+flier_data_len:    db $16,$14,$03,$05,$0c,$0c
+flier_colors:      db 2, 0, 4, 7, 2, 0
+flier_horz_min:    db $08,$08,$08,$08,$09,$09
+flier_horz_max:    db $f8,$f8,$f8,$f8,$f7,$f7
+flier_stop_flag:   db $ff,$00,$00,$00,$ff,$00
+flier_horz_off:
+        db $03,$03,$04,$04,$04,$03,$03,$01,$01,$05,$04,$04,$05,$fb,$fc,$fc
+        db $fb,$00,$00,$00,$fc,$fc,$fc,$05,$04,$03,$03,$04,$05,$fe,$fe,$f9
+        db $fa,$fb,$fc,$fc,$fb,$fb,$fb,$fc,$fc,$fb,$fa,$f9,$06,$06,$fa,$fa
+        db $02,$02,$02,$fe,$fe,$fe,$07,$05,$03,$ff,$fe,$fd,$00,$ff,$fe,$fd
+        db $fc,$f9,$fa,$fb,$fc,$fc,$f8,$f8,$f8,$f7,$fa,$fb,$fb,$fa,$fa,$f9
+flier_vert_off:
+        db $03,$02,$01,$00,$ff,$fe,$fd,$04,$fc,$05,$04,$fc,$fb,$05,$04,$fc
+        db $fb,$01,$00,$ff,$01,$00,$ff,$06,$05,$04,$fc,$fb,$fa,$04,$fc,$06
+        db $05,$04,$03,$02,$01,$00,$ff,$fe,$fd,$fc,$fb,$fa,$06,$fa,$06,$fa
+        db $01,$00,$ff,$01,$00,$ff,$00,$01,$02,$03,$04,$05,$ff,$fe,$fd,$fc
+        db $fb,$04,$03,$05,$04,$03,$04,$03,$02,$01,$00,$ff,$fe,$fd,$fc,$fb
+
+;=============================================================================
+; Smartbombs
+;=============================================================================
+; MoveSmartBomb - slot_index; carry set if the target was reached
+MoveSmartBomb:
+        call    ScanForExpl
+        ld      a, (sbomb_prox)
+        or      a
+        jp      z, MoveMissile
+        cp      $ff
+        jp      z, MoveMissile
+        call    CalcDesiredDir
+        ld      a, (wave_num)
+        cp      9
+        ld      a, (sbomb_prox)
+        jr      nc, .w9
+        or      1
+.w9:    ld      (sbomb_prox), a
+        call    CalcEvasiveMove1
+        jp      z, DoEvasiveMove
+        call    CalcEvasiveMove2
+        jp      z, DoEvasiveMove
+        jp      MoveMissile
+
+ScanForExpl:
+        xor     a
+        ld      (sbomb_prox), a
+        ld      a, 7
+        ld      (sfe_i), a
+.lp:    ld      a, (slot_index)
+        SETIX
+        ld      a, (sfe_i)
+        ld      e, a
+        ld      d, 0
+        ld      hl, peek_tbl
+        add     hl, de
+        ld      a, (ix+CURY)
+        add     a, (hl)
+        ld      c, a
+        inc     hl
+        inc     hl
+        ld      a, (ix+CURX)
+        add     a, (hl)
+        ld      b, a
+        call    ReadColorHi
+        cp      2
+        jr      nz, .ne
+        ld      a, (sfe_i)
+        ld      e, a
+        ld      d, 0
+        ld      hl, single_bits_rev
+        add     hl, de
+        ld      a, (sbomb_prox)
+        or      (hl)
+        ld      (sbomb_prox), a
+.ne:    ld      hl, sfe_i
+        dec     (hl)
+        jp      p, .lp
+        ret
+
+peek_tbl:       db $08,$06,$00,$fa,$f8,$fa,$00,$06,$08,$06
+
+CalcDesiredDir:
+        call    DoMissilePath
+        ld      a, (deltaY)
+        or      a
+        jr      nz, .nh
+        ld      a, 4
+        jr      .set
+.nh:    ld      a, (deltaX)
+        ld      c, a
+        ld      a, (deltaY)
+        call    Divide8_8               ; HL = dY/dX
+        ld      b, 4
+.lp:    ld      a, b
+        ld      e, a
+        ld      d, 0
+        push    hl
+        ld      hl, incr_int
+        add     hl, de
+        ld      a, (hl)
+        ld      hl, incr_frac
+        add     hl, de
+        ld      e, (hl)
+        pop     hl
+        ld      d, a                    ; DE = threshold
+        ld      a, h
+        cp      d
+        jr      nz, .ne
+        ld      a, l
+        cp      e
+.ne:    jr      nc, .found              ; quotient >= threshold
+        dec     b
+        jp      p, .lp
+        ld      b, 0
+.found: ld      a, b
+.set:   ld      (slope_adj), a
+        ld      a, (slot_index)
+        SETIX
+        ld      a, (ix+INCXI)
+        xor     (ix+INCYI)
+        jp      p, .same
+        ld      a, (slope_adj)
+        ld      b, a
+        ld      a, 4
+        sub     b
+        ld      (slope_adj), a
+.same:  ld      a, (ix+INCXI)
+        rla
+        ld      a, (ix+INCYI)
+        rla
+        rla
+        and     3
+        ld      e, a
+        ld      d, 0
+        ld      hl, move_dir_tbl
+        add     hl, de
+        ld      a, (slope_adj)
+        add     a, (hl)
+        ld      (sbomb_dir), a
+        ret
+
+move_dir_tbl:   db $0c, $08, $00, $04
+incr_int:       db $00, $00, $00, $01, $05
+incr_frac:      db $00, $32, $ab, $7f, $06
+
+; returns Z set + B = move index if found
+CalcEvasiveMove1:
+        ld      a, (sbomb_dir)
+        ld      b, a                    ; Y
+        ld      c, a                    ; X
+        ld      a, 8
+        ld      (cem_ctr), a
+.lp:    ld      a, b
+        call    EvadeMaskAnd
+        ret     z
+        ld      a, c
+        call    EvadeMaskAnd
+        jr      nz, .nx
+        ld      b, c
+        ret
+.nx:    dec     b
+        jp      p, .b0
+        ld      b, 15
+.b0:    inc     c
+        ld      a, c
+        cp      16
+        jr      c, .c0
+        ld      c, 0
+.c0:    ld      hl, cem_ctr
+        dec     (hl)
+        jp      p, .lp
+        or      1                       ; Z clear
+        ret
+
+EvadeMaskAnd:                           ; A = index -> sbomb_prox & mask (flags)
+        and     $1f
+        ld      e, a
+        ld      d, 0
+        ld      hl, evade_mask_tbl
+        add     hl, de
+        ld      a, (sbomb_prox)
+        and     (hl)
+        ret
+
+CalcEvasiveMove2:
+        ld      a, (sbomb_dir)
+        srl     a
+        ld      b, a
+        ld      c, a
+        ld      a, 4
+        ld      (cem_ctr), a
+.lp:    ld      a, b
+        call    ProxBitAnd
+        jr      z, .movey
+        ld      a, c
+        call    ProxBitAnd
+        jr      nz, .nomove
+        ld      b, c
+.movey: sla     b
+        xor     a
+        ret
+.nomove:
+        dec     b
+        jp      p, .b0
+        ld      b, 7
+.b0:    inc     c
+        ld      a, c
+        cp      8
+        jr      c, .c0
+        ld      c, 0
+.c0:    ld      hl, cem_ctr
+        dec     (hl)
+        jp      p, .lp
+        or      1
+        ret
+
+ProxBitAnd:
+        and     7
+        ld      e, a
+        ld      d, 0
+        ld      hl, single_bits_rev
+        add     hl, de
+        ld      a, (sbomb_prox)
+        and     (hl)
+        ret
+
+evade_mask_tbl:
+        db %10000011, %10000111, %00000111, %00001111
+        db %00001110, %00011110, %00011100, %00111100
+        db %00111000, %01111000, %01110000, %11110000
+        db %11100000, %11100001, %11000001, %11000011
+        db %10000011                    ; (index 16, out of range in the arcade)
+single_bits_rev: db $01, $02, $04, $08, $10, $20, $40, $80
+
+; DoEvasiveMove - B = move index (0-15)
+DoEvasiveMove:
+        ld      a, (slot_index)
+        SETIX
+        ld      a, (ix+CURX)
+        cp      $f7
+        jp      nc, MoveMissile
+        cp      $08
+        jp      c, MoveMissile
+        ld      a, (ix+CURY)
+        cp      206
+        jp      nc, MoveMissile
+        cp      45
+        jp      c, MoveMissile
+        ld      e, b
+        ld      d, 0
+        ld      hl, evade_frac + 4
+        add     hl, de
+        ld      a, (ix+XFRAC)
+        add     a, (hl)
+        ld      (ix+XFRAC), a
+        ld      hl, evade_int + 4
+        add     hl, de
+        ld      a, (ix+CURX)
+        adc     a, (hl)
+        ld      (ix+CURX), a
+        ld      hl, evade_frac
+        add     hl, de
+        ld      a, (ix+YFRAC)
+        add     a, (hl)
+        ld      (ix+YFRAC), a
+        ld      hl, evade_int
+        add     hl, de
+        ld      a, (ix+CURY)
+        adc     a, (hl)
+        ld      (ix+CURY), a
+        call    DoMissilePath
+        or      a                       ; carry clear: not at target
+        ret
+
+evade_frac:     db $00,$ec,$b4,$62, $00,$9e,$4c,$14, $00,$14,$4c,$9e
+                db $00,$62,$b4,$ec, $00,$ec,$b4,$62
+evade_int:      db $01,$00,$00,$00, $00,$ff,$ff,$ff, $ff,$ff,$ff,$ff
+                db $00,$00,$00,$00, $01,$00,$00,$00
+
+DrawSmartBomb:
+        ld      a, $ff
+        jr      DoDrawBomb
+EraseSmartBomb:
+        xor     a
+DoDrawBomb:
+        ld      (dsb_mask), a
+        ld      a, (slot_index)
+        SETIX
+        ld      a, 12
+        ld      (dsb_i), a
+.lp:    ld      a, (dsb_i)
+        ld      e, a
+        ld      d, 0
+        ld      hl, sb_y_off
+        add     hl, de
+        ld      a, (ix+CURY)
+        add     a, (hl)
+        ld      c, a
+        ld      hl, sb_x_off
+        add     hl, de
+        ld      a, (ix+CURX)
+        add     a, (hl)
+        ld      b, a
+        ld      hl, sb_col
+        add     hl, de
+        ld      a, (dsb_mask)
+        and     (hl)
+        call    PlotA
+        ld      hl, dsb_i
+        dec     (hl)
+        jp      p, .lp
+        ret
+
+sb_x_off:       db $00,$ff,$00,$01,$fe,$ff,$00,$01,$02,$ff,$00,$01,$00
+sb_y_off:       db $02,$01,$01,$01,$00,$00,$00,$00,$00,$ff,$ff,$ff,$fe
+sb_col:         db 2, 2, 4, 2, 2, 4, 0, 4, 2, 2, 4, 2, 2
+
+;=============================================================================
+; Missile / crosshair drawing
+;=============================================================================
+DrawMslHead:
+        ld      a, 4
+        jr      DoDrawTrail
+DrawMslTrail:
+        ld      a, (slot_index)
+        cp      8
+        ld      a, 7
+        jr      c, DoDrawTrail
+        ld      a, 2
+DoDrawTrail:
+        push    af
+        ld      a, (slot_index)
+        SETIX
+        ld      b, (ix+CURX)
+        ld      c, (ix+CURY)
+        pop     af
+        jp      PlotA
+
+; EraseTrail - re-walk the path of slot_index from its start, colour 0
+EraseTrail:
+        ld      a, (slot_index)
+        SETIX
+        ld      b, (ix+STARTX)
+        ld      c, (ix+STARTY)
+        ld      a, (ix+CURY)
+        ld      (et_last), a
+        cp      c
+        ret     z
+        ld      a, (ix+INCXF)
+        ld      (et_xf), a
+        ld      a, (ix+INCXI)
+        ld      (et_xi), a
+        ld      a, (ix+INCYF)
+        ld      (et_yf), a
+        ld      a, (ix+INCYI)
+        ld      (et_yi), a
+        xor     a
+        ld      (et_xc), a
+        ld      (et_yc), a
+.lp:    xor     a
+        call    PlotA
+        ld      a, (et_xf)
+        ld      hl, et_xc
+        add     a, (hl)
+        ld      (hl), a
+        ld      a, (et_xi)
+        adc     a, b
+        ld      b, a
+        ld      a, (et_yf)
+        ld      hl, et_yc
+        add     a, (hl)
+        ld      (hl), a
+        ld      a, (et_yi)
+        adc     a, c
+        ld      c, a
+        cp      232                     ; off the top / bottom of the screen
+        ret     nc
+        ld      hl, et_last
+        cp      (hl)
+        jr      nz, .lp
+        xor     a
+        jp      PlotA
+
+; DrawCrosshairs - restore the old crosshair background, draw at the new
+; position (colour 7)
+DrawCrosshairs:
+        ld      a, 3                    ; slot for colour 6/7 in the sky band
+        jr      DoDrawCrosshair
+ClearCrosshairs:
+        xor     a
+DoDrawCrosshair:
+        ; Same pixels, order and saved background as one ReadSlot/PlotSlot per
+        ; pixel (arcade order: arm pixels interleaved, horizontal first when
+        ; restoring, vertical first when drawing; only the centre pixel is
+        ; shared, so each arm is done whole, keeping that order at the centre).
+        ld      (dc_col), a
+        ld      a, (last_cross_yc)
+        cp      24
+        ret     c
+        push    iy
+        push    ix
+        ; restore: horizontal arm, store[13..7] at x = xc-3 .. xc+3
+        ld      iy, cross_back_store + 13
+        ld      a, (last_cross_xc)
+        ld      b, a
+        ld      a, (last_cross_yc)
+        call    DcRowRestore
+        ; vertical arm, store[6..0] at y = yc+3 .. yc-3
+        ld      iy, cross_back_store + 6
+        ld      a, (last_cross_xc)
+        ld      b, a
+        ld      a, (last_cross_yc)
+        call    DcColRestore
+        ld      a, (dc_col)
+        or      a
+        jr      z, .done                ; hiding: restore only
+        ld      a, (cross_yc)
+        cp      24
+        jr      c, .done
+        ld      (last_cross_yc), a
+        ld      a, (cross_xc)
+        ld      (last_cross_xc), a
+        ld      b, a
+        ld      a, (dc_col)
+        add     a, TB_OR0 >> 8
+        ld      (DcRowDraw.pg + 1), a
+        ld      (DcColDraw.pg + 1), a
+        ld      iy, cross_back_store + 6
+        ld      a, (last_cross_yc)
+        call    DcColDraw
+        ld      iy, cross_back_store + 13
+        ld      a, (last_cross_xc)
+        ld      b, a
+        ld      a, (last_cross_yc)
+        call    DcRowDraw
+.done:  pop     ix
+        pop     iy
+        ret
+
+; row A, x = B-3 .. B+3, IY = store (going down): where a pixel still shows
+; slot 3, put back the saved slot
+DcRowRestore:
+        call    DcRowSet
+.lp:    ld      h, TB_XBYTE >> 8
+        ld      a, (hl)
+        add     a, c
+        ld      e, a                    ; DE = byte
+        ld      h, TB_OR3 >> 8
+        ld      a, (de)
+        and     (hl)
+        cp      (hl)
+        jr      nz, .nx                 ; not slot 3
+        ld      a, (iy + 0)
+        add     a, TB_OR0 >> 8
+        ld      b, a
+        ld      h, TB_KEEP >> 8
+        ld      a, (de)
+        and     (hl)
+        ld      h, b
+        or      (hl)
+        ld      (de), a
+.nx:    dec     iy
+        inc     l
+        dec     ixl
+        jr      nz, .lp
+        ret
+
+; row A, x = B-3 .. B+3, IY = store (going down): save the slot, plot the
+; colour slot (patched at .pg)
+DcRowDraw:
+        call    DcRowSet
+.lp:    ld      h, TB_XBYTE >> 8
+        ld      a, (hl)
+        add     a, c
+        ld      e, a
+        call    DcSave
+.pg:    ld      b, 0                    ; colour slot page
+        ld      h, TB_KEEP >> 8
+        ld      a, (de)
+        and     (hl)
+        ld      h, b
+        or      (hl)
+        ld      (de), a
+        dec     iy
+        inc     l
+        dec     ixl
+        jr      nz, .lp
+        ret
+
+; C, D = row A's address, L = B - 3, IXL = 7
+DcRowSet:
+        ld      h, TB_ROWLO >> 8
+        ld      l, a
+        ld      c, (hl)
+        inc     h
+        ld      d, (hl)
+        ld      a, b
+        sub     3
+        ld      l, a
+        ld      ixl, 7
+        ret
+
+; save into (IY) the slot of the pixel at DE, column L
+DcSave:
+        ld      b, 0
+        ld      h, TB_OR1 >> 8
+        ld      a, (de)
+        and     (hl)
+        jr      z, .n1
+        inc     b
+.n1:    inc     h                       ; TB_OR2
+        ld      a, (de)
+        and     (hl)
+        jr      z, .n2
+        inc     b
+        inc     b
+.n2:    ld      (iy + 0), b
+        ret
+
+; column B, y = A+3 .. A-3, IY = store (going down)
+DcColRestore:
+        call    DcColSet
+.lp:    call    DcColAddr
+        ld      h, TB_OR3 >> 8
+        ld      a, (de)
+        and     (hl)
+        cp      (hl)
+        jr      nz, .nx
+        ld      a, (iy + 0)
+        add     a, TB_OR0 >> 8
+        ld      b, a
+        ld      h, TB_KEEP >> 8
+        ld      a, (de)
+        and     (hl)
+        ld      h, b
+        or      (hl)
+        ld      (de), a
+.nx:    dec     iy
+        dec     ixh
+        dec     ixl
+        jr      nz, .lp
+        ret
+
+DcColDraw:
+        call    DcColSet
+.lp:    call    DcColAddr
+        call    DcSave
+.pg:    ld      b, 0
+        ld      h, TB_KEEP >> 8
+        ld      a, (de)
+        and     (hl)
+        ld      h, b
+        or      (hl)
+        ld      (de), a
+        dec     iy
+        dec     ixh
+        dec     ixl
+        jr      nz, .lp
+        ret
+
+; IXH = A + 3 (first row), IXL = 7, C = column byte, L = B
+DcColSet:
+        add     a, 3
+        ld      ixh, a
+        ld      ixl, 7
+        ld      h, TB_XBYTE >> 8
+        ld      l, b
+        ld      c, (hl)
+        ret
+
+; DE = byte of row IXH at column byte C; L = the column again
+DcColAddr:
+        ld      b, l
+        ld      a, ixh
+        ld      l, a
+        ld      h, TB_ROWLO >> 8
+        ld      a, (hl)
+        add     a, c
+        ld      e, a
+        inc     h
+        ld      d, (hl)
+        ld      l, b
+        ret
+
+InitCrosshairs:
+        ld      a, 128
+        ld      (last_cross_xc), a
+        ld      (cross_xc), a
+        ld      a, 80
+        ld      (last_cross_yc), a
+        ld      (cross_yc), a
+        ld      hl, cross_back_store
+        ld      b, 14
+.lp:    ld      (hl), 0
+        inc     hl
+        djnz    .lp
+        ret
+
+HideCrosshairs:
+        call    ClearCrosshairs
+        xor     a
+        ld      (cross_yc), a
+        ld      (last_cross_yc), a
+        ret
+
+; DrawTargetX - flashing X at the crosshairs (colour 4)
+DrawTargetX:
+        ld      a, (cross_xc)
+        ld      b, a
+        ld      a, (cross_yc)
+        ld      c, a
+        ld      a, 4
+        jr      DoDrawTargetX
+; EraseTargetX - for ABM slot_index
+EraseTargetX:
+        ld      a, (slot_index)
+        SETIX
+        ld      b, (ix+TARGX)
+        ld      c, (ix+TARGY)
+        xor     a
+DoDrawTargetX:
+        ld      (dtx_col), a
+        ld      a, c
+        add     a, 2
+        ld      c, a
+        ld      a, b
+        add     a, 2
+        ld      (dtx_x2), a
+        sub     4
+        ld      (dtx_x1), a
+        ld      a, 5
+        ld      (dtx_n), a
+.lp:    ld      a, (dtx_x2)
+        ld      b, a
+        ld      a, (dtx_col)
+        call    PlotA
+        ld      a, (dtx_x1)
+        ld      b, a
+        ld      a, (dtx_col)
+        call    PlotA
+        dec     c
+        ld      hl, dtx_x2
+        dec     (hl)
+        ld      hl, dtx_x1
+        inc     (hl)
+        ld      hl, dtx_n
+        dec     (hl)
+        jr      nz, .lp
+        ret
+
+;=============================================================================
+; Tables
+;=============================================================================
+city_x_tbl:     db $5f, $b4, $94, $2c, $47, $d0
+abm_silo_x_tbl: db $14, $7b, $f0
+city_y_tbl:     db $10, $15, $12, $12, $11, $11
+abm_silo_y_tbl: db $16, $16, $16
+single_bits:    db $80, $40, $20, $10, $08, $04, $02, $01
+
+icbm_count_tbl: db $0c,$0f,$12,$0c,$10,$0e,$11,$0a,$0d,$10,$13,$0c,$0e,$10,$12,$0e
+                db $11,$13,$16
+icbm_spd_frac_tbl: db $d0,$e0,$c0,$08,$a0,$60,$40,$20,$10,$0a,$06,$04,$02,$01,$00
+icbm_spd_int_tbl:  db $04,$02,$01,$01,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00
+sbomb_count_tbl: db $00,$00,$00,$00,$00,$01,$01,$02,$03,$04,$04,$05,$05,$06,$06,$07
+                db $07,$07,$07
+flier_msl_delay_tbl:  db $80,$60,$40,$30,$20,$20,$10
+flier_charge_int_tbl: db $f0,$a0,$80,$80,$60,$40,$20
+
+;=============================================================================
+; Variables
+;=============================================================================
+rnd_seed:       dw $ACE1
+last_sfx:       db 0
+func_index:     db FN_SHOW_TITLE
+next_func_index: db 0
+play_mode_flag: db 0
+num_players:    db 0
+cur_plyr_num:   db 0
+next_player:    db 0
+wave_num:       db 1
+frame4_delay_ctr: db 0
+game_frame_ctr: db 0
+credit_count:   db 2
+num_live_icbms: db 0
+wave_icbm_count: db 0
+num_explosions: db 0
+num_expl_abms:  db 0
+num_expl_icbms: db 0
+next_expl_slot: db 0
+slot_index:     db 0
+abms_left:      db 0, 0, 0
+cross_frac:     db 0, 0
+cross_xc:       db 128                  ; cross_xc / cross_yc must be adjacent
+cross_yc:       db 0
+last_cross_xc:  db 128
+last_cross_yc:  db 0
+cross_back_store: ds 14
+icbm_move_ctr:  dw 0
+icbm_move_delay: dw 0
+exp_seq_index:  db 0
+base_score_bcd: dw 0
+active_abm_count: db 0
+incoming_min_y: db 0
+incoming_max_y: db 0
+full_speed_flag: db 0
+num_cities:     db 0, 0
+mirv_slot:      db $ff
+bonus_award_sc: db 0, 0
+live_city_mask: db 0, 0
+flier_move_ctr: db 0
+flier_move_dir: db 0
+flier_fire_ctr: db 0
+city_targ_flags: db 0                   ; must be followed by silo_targ_flags
+silo_targ_flags: db 0
+live_silo_mask: db 0
+score_color:    db 2
+cities_destroyed: db 0
+sbomb_dir:      db 0
+bcd3_acc:       db 0, 0, 0
+score_dirty_flag: db 0
+sbomb_prox:     db 0
+flier_type:     db 0
+draw_1up_flag:  db 0
+smartbomb_mask: db 0
+num_live_bombs: db 0
+wave_sbomb_count: db 0
+incoming_ctr:   db 0
+score_mult:     db 1
+atk_create_ctr: db 0
+flier_fire_delay: db 0
+flier_charge_int: db 0
+flier_charge_ctr: db 0
+cur_score_lo:   db 0, 0
+cur_score_md:   db 0, 0
+cur_score_hi:   db 0, 0
+trk_h:          db 0
+trk_v:          db 0
+joy_hold:       db 0
+deltaX:         db 0
+deltaY:         db 0
+result_int:     dw 0                    ; (L = frac, H = int)
+have_abms:      db 0
+; scratch
+ns_best:        db 0
+ns_bit:         db 0
+la_silo:        db 0
+dmi_y:          db 0
+ua_slot:        db 0
+ua_ctr:         db 0
+ue_idx:         db 0
+ue_end:         db 0
+cc_unit:        db 0
+cc_radius:      db 0
+cd_dist:        db 0
+cd_x2:          db 0
+cd_y2:          db 0
+cg_idx:         db 0
+cg_silo:        db 0
+sm_src:         db 0
+untarg_city:    db 0
+untarg_silo:    db 0
+st_targ:        db 0
+prb_mask:       db 0
+prb_n:          db 0
+mp_dist:        db 0
+df_x:           db 0
+df_chunk:       db 0
+df_cnt:         db 0
+df_col:         db 0
+df_min:         db 0
+df_max:         db 0
+df_off:         db 0
+sfe_i:          db 0
+slope_adj:      db 0
+cem_ctr:        db 0
+dsb_mask:       db 0
+dsb_i:          db 0
+et_last:        db 0
+et_xf:          db 0
+et_xi:          db 0
+et_yf:          db 0
+et_yi:          db 0
+et_xc:          db 0
+et_yc:          db 0
+dc_col:         db 0
+dtx_col:        db 0
+dtx_x1:         db 0
+dtx_x2:         db 0
+dtx_n:          db 0

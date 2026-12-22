@@ -1,0 +1,8 @@
+;=============================================================================
+; _epilogue.a80 - end-of-image marker. Must be the LAST file in the project
+; file list so it checks the full assembled size. (Moved out of main.asm when
+; the project switched from include-based to project-file-list assembly.)
+;=============================================================================
+        ASSERT  $ < VIDEOMEM
+
+imageend:

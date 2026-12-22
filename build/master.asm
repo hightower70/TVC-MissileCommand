@@ -1,0 +1,11 @@
+; master include list (mirrors MissileCommand.yateproj order) - used by build.ps1
+    include "../src/definitions.a80"
+    include "../src/main.asm"
+    include "../src/gfx.a80"
+    include "../src/irq.a80"
+    include "../src/game.a80"
+    include "../src/screens.a80"
+    include "../src/sound.a80"
+    include "../src/mouse.a80"
+    include "../src/font.a80"
+    include "../src/_epilogue.a80"

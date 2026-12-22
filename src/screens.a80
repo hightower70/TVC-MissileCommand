@@ -1,0 +1,2242 @@
+;=============================================================================
+; screens.a80 - text, scores, ammo / city drawing and the non-play state
+; functions (wave set-up, bonus tally, game over, title, high scores),
+; ported from the arcade code.  Names follow the arcade disassembly.
+;=============================================================================
+
+;=============================================================================
+; BCD score arithmetic
+;=============================================================================
+ZeroBcdAcc:
+        xor     a
+        ld      (bcd3_acc), a
+        ld      (bcd3_acc + 1), a
+        ld      (bcd3_acc + 2), a
+        ret
+
+; SetBaseScoreX - acc = base_score * (B + 1)
+SetBaseScoreX:
+        call    ZeroBcdAcc
+; AddBaseScoreX - acc += base_score * (B + 1)
+AddBaseScoreX:
+        inc     b
+.lp:    ld      hl, bcd3_acc
+        ld      a, (base_score_bcd)
+        add     a, (hl)
+        daa
+        ld      (hl), a
+        inc     hl
+        ld      a, (base_score_bcd + 1)
+        adc     a, (hl)
+        daa
+        ld      (hl), a
+        inc     hl
+        ld      a, 0
+        adc     a, (hl)
+        daa
+        ld      (hl), a
+        djnz    .lp
+        ret
+
+; AddBcd5x - acc += 5 * score_mult
+AddBcd5x:
+        ld      a, (score_mult)
+        ld      b, a
+.lp:    ld      hl, bcd3_acc
+        ld      a, 5
+        add     a, (hl)
+        daa
+        ld      (hl), a
+        inc     hl
+        ld      a, 0
+        adc     a, (hl)
+        daa
+        ld      (hl), a
+        inc     hl
+        ld      a, 0
+        adc     a, (hl)
+        daa
+        ld      (hl), a
+        djnz    .lp
+        ret
+
+SetZeroScores:
+        ld      hl, cur_score_lo
+        ld      b, 6
+.lp:    ld      (hl), 0
+        inc     hl
+        djnz    .lp
+        ret
+
+; AddBcdToScore - score[cur player] += acc; acc = new score
+AddBcdToScore:
+        ld      a, (cur_plyr_num)
+        ld      e, a
+; AddBcdToScoreP - E = player
+AddBcdToScoreP:
+        ld      a, (play_mode_flag)
+        or      a
+        call    z, ZeroBcdAcc
+        ld      d, 0
+        ld      hl, cur_score_lo
+        add     hl, de
+        ld      a, (bcd3_acc)
+        add     a, (hl)
+        daa
+        ld      (hl), a
+        ld      (bcd3_acc), a
+        inc     hl
+        inc     hl
+        ld      a, (bcd3_acc + 1)
+        adc     a, (hl)
+        daa
+        ld      (hl), a
+        ld      (bcd3_acc + 1), a
+        inc     hl
+        inc     hl
+        ld      a, (bcd3_acc + 2)
+        adc     a, (hl)
+        daa
+        ld      (hl), a
+        ld      (bcd3_acc + 2), a
+        ld      a, $ff
+        ld      (score_dirty_flag), a
+        ret
+
+; CheckBonusCity - a bonus city every 10,000 points (arcade default setting)
+BONUS_CITY_SC   equ $10
+CheckBonusCity:
+        ld      a, (cur_plyr_num)
+        ld      e, a
+        ld      d, 0
+        ld      hl, cur_score_md
+        add     hl, de
+        ld      a, (hl)
+        rrca
+        rrca
+        rrca
+        rrca
+        and     $0f
+        ld      c, a
+        inc     hl
+        inc     hl                      ; cur_score_hi[p]
+        ld      a, (hl)
+        add     a, a
+        add     a, a
+        add     a, a
+        add     a, a
+        or      c                       ; AB of xAB,xxx
+        ld      hl, bonus_award_sc
+        add     hl, de
+        sub     (hl)
+        daa
+.lp:    sub     BONUS_CITY_SC
+        daa
+        ret     c
+        push    af
+        push    hl
+        ld      hl, num_cities
+        add     hl, de
+        inc     (hl)
+        pop     hl
+        ld      a, (hl)
+        add     a, BONUS_CITY_SC
+        daa
+        ld      (hl), a
+        pop     af
+        jr      .lp
+
+;=============================================================================
+; Number printing
+;=============================================================================
+; PrintBcdNumber - A = colour, B = x, C = y, number in bcd3_acc
+PrintBcdNumber:
+        ld      (num_fg), a
+        ld      a, b
+        ld      (msg_h), a
+        ld      a, c
+        ld      (msg_v), a
+        xor     a
+        ld      (pz_flag), a
+        ld      hl, bcd3_acc + 2
+        ld      b, 3
+.lp:    push    bc
+        push    hl
+        ld      a, (hl)
+        rrca
+        rrca
+        rrca
+        rrca
+        and     $0f
+        call    .digit
+        pop     hl
+        pop     bc
+        ld      a, b
+        dec     a
+        jr      nz, .nr
+        dec     a
+        ld      (pz_flag), a            ; always print the last digit
+.nr:    push    bc
+        push    hl
+        ld      a, (hl)
+        and     $0f
+        call    .digit
+        pop     hl
+        pop     bc
+        dec     hl
+        djnz    .lp
+        ret
+.digit: or      a
+        jr      z, .zero
+        ld      (pz_flag), a
+        jr      DoDrawSmallNum
+.zero:  ld      a, (pz_flag)
+        or      a
+        ld      a, 0
+        jr      nz, DoDrawSmallNum
+        dec     a
+        jr      DoDrawSmallNum
+
+; DrawSmallNum - A = 0..18 ($ff = blank), B = x, C = y, colour in num_fg
+DrawSmallNum:
+        ld      e, a
+        ld      a, b
+        ld      (msg_h), a
+        ld      a, c
+        ld      (msg_v), a
+        ld      a, e
+DoDrawSmallNum:
+        cp      19
+        jr      nc, .blank
+        cp      10
+        jr      c, .single
+        sub     10
+        push    af
+        ld      a, 1
+        call    .draw
+        pop     af
+.single:
+        jr      .draw
+.blank: ld      a, $ff
+.draw:  inc     a
+        jr      z, .sp
+        add     a, '0' - 1
+        jr      .ch
+.sp:    ld      a, ' '
+.ch:    call    GlyphForChar
+        ld      (gl_ptr), hl
+        ld      a, (msg_h)
+        ld      (gl_x), a
+        add     a, 8
+        ld      (msg_h), a
+        ld      a, (msg_v)
+        ld      (gl_y), a
+        ld      a, (num_fg)
+        ld      (gl_fg), a
+        xor     a
+        ld      (gl_bg), a
+        ld      (gl_pres), a
+        inc     a
+        ld      (gl_hs), a
+        ld      (gl_vs), a
+        jp      DrawGlyph
+
+;=============================================================================
+; Messages
+;=============================================================================
+EraseMessageLine:
+        ld      e, $a0
+        jr      DoPrintMessage
+EraseMessage:
+        ld      e, $80
+        jr      DoPrintMessage
+PrintMessage:
+        ld      e, $00
+        jr      DoPrintMessage
+PrintMessagePr:
+        ld      e, $ff
+; DoPrintMessage - A = message index, E = action
+DoPrintMessage:
+        push    af
+        ld      a, e
+        ld      (gl_pres), a
+        pop     af
+        ld      e, a
+        ld      d, 0
+        ld      hl, msg_size_tbl
+        add     hl, de
+        ld      a, (hl)
+        and     $0f
+        ld      (gl_vs), a
+        ld      a, (hl)
+        rrca
+        rrca
+        rrca
+        rrca
+        and     $0f
+        ld      (gl_hs), a
+        ld      hl, msg_vert_tbl
+        add     hl, de
+        ld      a, (hl)
+        ld      (msg_v), a
+        ld      hl, msgs_en
+        add     hl, de
+        add     hl, de
+        add     hl, de
+        ld      a, (hl)
+        ld      (msg_h), a
+        inc     hl
+        ld      a, (hl)
+        inc     hl
+        ld      h, (hl)
+        ld      l, a                    ; HL = string
+        ld      a, 7
+        ld      (gl_fg), a
+        xor     a
+        ld      (gl_bg), a
+        ld      a, (gl_pres)
+        cp      $80
+        jr      z, EraseStringPartial
+        cp      $a0
+        jr      z, EraseStringLine
+; PrintString - HL = DCI string at (msg_h, msg_v)
+PrintString:
+.lp:    ld      a, (hl)
+        push    hl
+        call    GlyphForChar
+        ld      (gl_ptr), hl
+        ld      a, (msg_h)
+        ld      (gl_x), a
+        ld      a, (msg_v)
+        ld      (gl_y), a
+        call    DrawGlyph
+        ld      a, (gl_hs)
+        add     a, a
+        add     a, a
+        add     a, a
+        ld      hl, msg_h
+        add     a, (hl)
+        ld      (hl), a
+        pop     hl
+        ld      a, (hl)
+        inc     hl
+        or      a
+        jp      p, .lp
+        ret
+
+; EraseStringLine - clear the 8 lines of the message (2bpp only)
+EraseStringLine:
+        xor     a
+        ld      (ec_x), a
+        ld      a, 64
+        jr      EraseChunk
+; EraseStringPartial - HL = string
+EraseStringPartial:
+        ld      b, 0
+.len:   inc     b
+        ld      a, (hl)
+        inc     hl
+        or      a
+        jp      p, .len
+        ld      a, (msg_h)
+        sub     4
+        ld      (ec_x), a
+        ld      a, b
+        add     a, a                    ; 2 bytes (8 pixels) per char
+; EraseChunk - A = byte count (4 pixels each), ec_x = left, msg_v = centre
+EraseChunk:
+        ld      (ec_nb), a
+        ld      a, (msg_v)
+        add     a, 4
+        ld      (ec_y), a
+        ld      a, 8
+        ld      (ec_rows), a
+.row:   ld      a, (ec_y)
+        ld      c, a
+        cp      32
+        jr      c, .low
+        ld      h, TB_ROWLO >> 8
+        ld      l, c
+        ld      e, (hl)
+        inc     h
+        ld      d, (hl)
+        ld      a, (ec_x)
+        rrca
+        rrca
+        and     $3f
+        add     a, e
+        ld      e, a
+        ld      a, (ec_nb)
+        ld      b, a
+        ex      de, hl
+.z:     ld      (hl), 0
+        inc     hl
+        djnz    .z
+        jr      .next
+.low:   ld      a, (ec_x)
+        ld      b, a
+        ld      a, (ec_nb)
+        add     a, a
+        add     a, a
+        ld      (ec_cnt), a             ; 0 = 256 pixels
+.lp:    xor     a
+        call    PlotK
+        inc     b
+        ld      hl, ec_cnt
+        dec     (hl)
+        jr      nz, .lp
+.next:  ld      hl, ec_y
+        dec     (hl)
+        ld      hl, ec_rows
+        dec     (hl)
+        jr      nz, .row
+        ret
+
+;=============================================================================
+; Scores and player indicator
+;=============================================================================
+PrintTopScores:
+        ld      hl, hscore_scores + 21
+        ld      de, bcd3_acc
+        ld      bc, 3
+        ldir
+        ld      a, 2
+        ld      bc, 100 * 256 + 226
+        call    PrintBcdNumber
+PrintScores:
+        ld      a, (play_mode_flag)
+        or      a
+        jr      nz, .playing
+        ld      a, (cur_score_lo + 1)
+        ld      hl, cur_score_md + 1
+        or      (hl)
+        ld      hl, cur_score_hi + 1
+        or      (hl)
+        jr      .test
+.playing:
+        ld      a, (num_players)
+.test:  or      a
+        jr      z, .no2
+        ld      e, 1
+        call    PrintPlyrScore
+.no2:   ld      e, 0
+; PrintPlyrScore - E = player
+PrintPlyrScore:
+        push    de
+        call    ZeroBcdAcc
+        pop     de
+        push    de
+        call    AddBcdToScoreP
+        pop     de
+        ld      b, 29
+        ld      a, e
+        or      a
+        jr      z, .p1
+        ld      b, 176
+.p1:    xor     a
+        ld      (score_dirty_flag), a
+        ld      c, 226
+        ld      a, (score_color)
+        jp      PrintBcdNumber
+
+DrawPlyrIndic:
+        ld      a, 7
+DrawPlyrIndicC:
+        ld      (gl_fg), a
+        ld      a, (cur_plyr_num)
+        call    .draw
+        xor     a
+        ld      (gl_fg), a
+        ld      a, (cur_plyr_num)
+        xor     1
+.draw:  or      a
+        ld      a, $21
+        ld      b, 77
+        jr      z, .p1
+        inc     a
+        ld      b, 168
+.p1:    ld      c, 226
+        jp      DrawLetterByIdx
+
+UpdatePlyrIndic:
+        ld      a, (draw_1up_flag)
+        or      a
+        jr      z, DrawPlyrIndic
+        xor     a
+        jr      DrawPlyrIndicC
+
+; UpdateFlashIndic - 1UP/2UP arrow in a game, arrows over the cities in the
+; attract-mode game
+UpdateFlashIndic:
+        ld      a, (play_mode_flag)
+        or      a
+        jr      nz, UpdatePlyrIndic
+        ld      a, (func_index)
+        cp      FN_PLAY_GAME
+        ret     nz
+        ld      a, (draw_1up_flag)
+        or      a
+        ld      a, 0
+        jr      nz, .col
+        ld      a, 2
+.col:   ld      (gl_fg), a
+        ld      a, 5
+        ld      (ufi_ctr), a
+.lp:    ld      a, (ufi_ctr)
+        ld      e, a
+        ld      d, 0
+        ld      hl, city_x_tbl
+        add     hl, de
+        ld      b, (hl)
+        ld      c, 36
+        ld      a, $1c
+        call    DrawLetterByIdx
+        ld      hl, ufi_ctr
+        dec     (hl)
+        jp      p, .lp
+        ret
+
+PrintPlayerN:
+        xor     a
+        call    PrintMessagePr
+        ld      a, 2
+        ld      (num_fg), a
+        ld      a, (cur_plyr_num)
+        inc     a
+        ld      bc, 156 * 256 + 144
+        jp      DrawSmallNum
+
+;=============================================================================
+; Ammo, launchers, cities, terrain
+;=============================================================================
+; EraseAmmo - A = silo
+EraseAmmo:
+        ld      c, a
+        ld      b, 0
+        ld      hl, abms_left
+        add     hl, bc
+        ld      a, (hl)
+        inc     a
+        ld      e, a
+        ld      a, 1
+; DrawAmmo1 - C = silo, E = ammo index 1..10, A = colour
+DrawAmmo1:
+        ld      (da_col), a
+        ld      d, 0
+        ld      b, 0
+        ld      hl, abm_silo_x_tbl
+        add     hl, bc
+        ld      a, (hl)
+        ld      hl, abm_xoffset_tbl - 1
+        add     hl, de
+        add     a, (hl)
+        ld      b, a
+        ld      hl, abm_yoffset_tbl - 1
+        add     hl, de
+        ld      a, $16
+        add     a, (hl)
+        ld      c, a
+        ld      a, (da_col)
+; DrawAmmoIcon - B = x, C = y of the top pixel, A = colour
+DrawAmmoIcon:
+        ld      (da_col), a
+        call    PlotA
+        dec     c
+        ld      a, (da_col)
+        call    PlotA
+        dec     c
+        ld      a, (da_col)
+        call    PlotA
+        dec     c
+        ld      a, (da_col)
+        call    PlotA
+        dec     b
+        ld      a, (da_col)
+        call    PlotA
+        dec     c
+        ld      a, (da_col)
+        call    PlotA
+        inc     b
+        inc     b
+        ld      a, (da_col)
+        call    PlotA
+        inc     c
+        ld      a, (da_col)
+        jp      PlotA
+
+; DrawAllAmmo - C = silo
+DrawAllAmmo:
+        ld      b, 0
+        ld      hl, abms_left
+        add     hl, bc
+        ld      a, (hl)
+        or      a
+        ret     z
+.lp:    ld      (da_cnt), a
+        ld      e, a
+        push    bc
+        ld      a, 7
+        call    DrawAmmo1
+        pop     bc
+        ld      a, (da_cnt)
+        dec     a
+        jr      nz, .lp
+        ret
+
+abm_yoffset_tbl: db $02,$ff,$ff,$fc,$fc,$fc,$f9,$f9,$f9,$f9
+abm_xoffset_tbl: db $00,$fd,$03,$fa,$00,$06,$fd,$03,$f7,$09
+
+; PrintLauncherLow - A = silo
+PrintLauncherLow:
+        add     a, $16
+        jp      PrintMessagePr
+; PrintLauncherOut - A = silo
+PrintLauncherOut:
+        push    af
+        add     a, $16
+        call    EraseMessage
+        pop     af
+        add     a, $0f
+        jp      PrintMessagePr
+
+; EraseCity - A = city index
+EraseCity:
+        ld      e, a
+        ld      d, 0
+        ld      hl, city_x_tbl
+        add     hl, de
+        ld      b, (hl)
+        ld      hl, city_y_tbl
+        add     hl, de
+        ld      c, (hl)
+        ld      de, 0
+        jr      DrawCity
+
+DrawCities:
+        ld      a, 5
+        ld      (dcs_ctr), a
+.lp:    ld      a, (cur_plyr_num)
+        ld      e, a
+        ld      d, 0
+        ld      hl, live_city_mask
+        add     hl, de
+        ld      a, (dcs_ctr)
+        ld      e, a
+        ld      a, (hl)
+        ld      hl, single_bits
+        add     hl, de
+        and     (hl)
+        jr      z, .dead
+        ld      hl, city_x_tbl
+        add     hl, de
+        ld      b, (hl)
+        ld      hl, city_y_tbl
+        add     hl, de
+        ld      c, (hl)
+        ld      de, $0703
+        call    DrawCity
+.dead:  ld      hl, dcs_ctr
+        dec     (hl)
+        jp      p, .lp
+        ret
+
+; DrawCity - B = x, C = y, D = colour 0 (far parts), E = colour 1 (near parts)
+DrawCity:
+        ld      a, d
+        ld      (dct_c0), a
+        ld      a, e
+        ld      (dct_c1), a
+        ld      a, b
+        ld      (dct_x), a
+        ld      a, c
+        ld      (dct_y), a
+        ld      a, 3
+        ld      (dct_n), a
+.lp:    ld      a, (dct_n)
+        ld      e, a
+        ld      d, 0
+        ld      hl, city_col_idx
+        add     hl, de
+        ld      a, (hl)
+        or      a
+        ld      a, (dct_c0)
+        jr      z, .c0
+        ld      a, (dct_c1)
+.c0:    ld      (gl_fg), a
+        ld      hl, city_x_off
+        add     hl, de
+        ld      a, (dct_x)
+        add     a, (hl)
+        ld      b, a
+        ld      a, (dct_y)
+        ld      c, a
+        ld      hl, city_glyph
+        add     hl, de
+        ld      a, (hl)
+        call    DrawLetterByIdx
+        ld      hl, dct_n
+        dec     (hl)
+        jp      p, .lp
+        ret
+
+city_col_idx:   db 1, 0, 1, 0
+city_glyph:     db $1e, $1d, $20, $1f
+city_x_off:     db $fc, $fc, $04, $04
+
+; DrawCityBkgnd - terrain in colour 1, lines 25 down to 0
+DrawCityBkgnd:
+        ld      hl, city_bk_data
+        ld      c, 25
+.line:  push    hl                      ; start of this line's data
+.span:  ld      a, (hl)
+        cp      $ff
+        jr      z, .eol
+        ld      b, a
+        inc     hl
+        ld      a, (hl)
+        inc     hl
+        ld      (cb_end), a
+        push    hl
+.px:    ld      a, 1
+        call    PlotA
+        ld      a, (cb_end)
+        cp      b
+        jr      z, .sdone
+        inc     b
+        jr      .px
+.sdone:
+        pop     hl
+        jr      .span
+.eol:   inc     hl
+        pop     de
+        ld      a, (hl)
+        cp      $fe
+        jr      nz, .nlast
+        ex      de, hl                  ; repeat the last line
+.nlast: dec     c
+        jp      p, .line
+        ret
+
+;=============================================================================
+; Palette
+;=============================================================================
+SetColorPalette:
+        ld      a, (wave_num)
+        dec     a
+        srl     a
+.div:   cp      10
+        jr      c, .ok
+        sub     10
+        jr      .div
+.ok:    ld      e, a
+        ld      d, 0
+        ld      hl, color_table
+        add     hl, de
+        ld      e, (hl)
+        ld      hl, color_table
+        add     hl, de                  ; last byte of the set
+        ld      de, color_palette + 6
+        ld      b, 4
+.lp:    ld      a, (hl)
+        and     $0f
+        inc     de
+        ld      (de), a
+        dec     de
+        ld      a, (hl)
+        rrca
+        rrca
+        rrca
+        rrca
+        and     $0f
+        ld      (de), a
+        dec     hl
+        dec     de
+        dec     de
+        djnz    .lp
+        ret
+
+color_table:    db $19,$1d,$21,$15,$25,$2d,$31,$0d,$11,$29
+                db $2a,$e0,$e2,$66      ; #7
+                db $06,$42,$40,$aa      ; #8
+                db $e6,$22,$0a,$cc      ; #3
+                db $e2,$68,$6e,$cc      ; #0
+                db $e2,$a8,$ae,$cc      ; #1
+                db $ec,$62,$64,$aa      ; #2
+                db $c2,$64,$6c,$ee      ; #4
+                db $62,$ea,$e6,$cc      ; #9
+                db $82,$6e,$68,$cc      ; #5
+                db $4a,$ee,$48,$22      ; #6
+
+SetPaletteBlack:
+        ld      hl, color_palette
+        ld      b, 8
+.lp:    ld      (hl), $0e
+        inc     hl
+        djnz    .lp
+        ret
+
+;=============================================================================
+; State functions
+;=============================================================================
+; Func $14: title
+F_ShowTitle:
+        ld      a, 64
+        ld      (icbm_move_ctr), a      ; initial delay
+        ld      a, 16
+        ld      (icbm_move_ctr + 1), a  ; explosion repeats
+        xor     a
+        ld      (play_mode_flag), a
+        ld      (color_cyc_mask), a
+        call    SetPaletteBlack
+        call    ClearVideo
+        ld      a, $1c
+        call    PrintMessage
+        ld      a, $1d
+        call    PrintMessage
+        ld      a, $06
+        ld      (color_palette + 6), a
+        call    ClearExplosions
+        ld      a, FN_TITLE_EXPLS
+        ld      (func_index), a
+        ret
+
+ClearExplosions:
+        ld      hl, GSPAGE + $56
+        ld      b, 20
+.lp:    ld      (hl), 0
+        inc     hl
+        djnz    .lp
+        ret
+
+; Func $16
+F_TitleExpls:
+        ld      hl, icbm_move_ctr
+        ld      a, (hl)
+        or      a
+        jr      z, .go
+        dec     (hl)
+        ret
+.go:    inc     hl
+        dec     (hl)
+        jr      nz, DrawTitleExpl
+        ld      a, FN_INIT_GAME
+        ld      (func_index), a
+        ret
+
+DrawTitleExpl:
+        ld      a, 19
+        ld      (dte_i), a
+.lp:    ld      a, (dte_i)
+        SETIX
+        xor     a
+        ld      (ex_r1), a
+        ld      a, (ix+EXPY)
+        or      a
+        jr      z, .new
+        ld      a, (ix+EXPRAD)
+        call    .draw
+.new:   ld      a, %11111100
+        ld      (color_cyc_mask), a
+        call    Rnd
+        and     7
+        or      4
+        ld      (ix+EXPRAD), a
+        ld      (ex_r1), a
+        call    Rnd
+        ld      (ix+EXPX), a
+.rty:   call    Rnd
+        cp      208
+        jr      nc, .rty
+        cp      56
+        jr      c, .rty
+        ld      (ix+EXPY), a
+        xor     a
+        call    .draw
+        ld      hl, dte_i
+        dec     (hl)
+        jp      p, .lp
+        ret
+.draw:  ld      (ex_r0), a
+        ld      a, (ix+EXPY)
+        ld      (ex_y), a
+        ld      a, (ix+EXPX)
+        ld      (ex_x), a
+        push    ix
+        call    DrawExplosion
+        pop     ix
+        ret
+
+; Func $00
+F_InitGame:
+        ld      a, 2
+        ld      (score_color), a
+        ld      a, (play_mode_flag)
+        or      a
+        call    nz, SetZeroScores
+        xor     a
+        ld      (next_player), a
+        ld      (num_cities + 1), a
+        ld      (live_city_mask + 1), a
+        ld      (bonus_award_sc), a
+        ld      (bonus_award_sc + 1), a
+        inc     a
+        ld      (wave_num), a
+        ld      a, (num_players)
+        ld      e, a
+        ld      d, 0
+.lp:    ld      hl, num_cities
+        add     hl, de
+        ld      (hl), 6
+        ld      hl, live_city_mask
+        add     hl, de
+        ld      (hl), %11111100
+        dec     e
+        jp      p, .lp
+        ld      a, FN_PREP_WAVE
+        ld      (func_index), a
+        ret
+
+; Func $02
+F_PrepWave:
+        ld      a, (next_player)
+        ld      (cur_plyr_num), a
+        call    InitPokey
+        ld      a, SFX_START_WAVE
+        call    StartSfx
+        ld      a, (play_mode_flag)
+        or      a
+        jr      nz, .game
+        ld      a, 1
+        ld      (wave_num), a
+        ld      e, 0
+        ld      a, 18
+        jr      .set
+.game:  ld      a, (wave_num)
+        cp      19
+        jr      c, .lt19
+        ld      a, 19
+.lt19:  dec     a
+        ld      e, a
+        ld      d, 0
+        ld      hl, icbm_count_tbl
+        add     hl, de
+        ld      a, (hl)
+.set:   ld      (wave_icbm_count), a
+        ld      d, 0
+        ld      hl, sbomb_count_tbl
+        add     hl, de
+        ld      a, (hl)
+        ld      (wave_sbomb_count), a
+        ld      a, %00110000
+        ld      (color_cyc_mask), a
+        call    PrepWaveScreen
+        call    SetMultAndSpeed
+        ld      a, $ff
+        ld      (mirv_slot), a
+        xor     a
+        ld      (full_speed_flag), a
+        ld      (next_expl_slot), a
+        ld      (num_explosions), a
+        ld      (num_expl_icbms), a
+        ld      (num_expl_abms), a
+        ld      (num_live_bombs), a
+        ld      (flier_fire_ctr), a
+        ld      (smartbomb_mask), a
+        ld      (num_live_icbms), a
+        ld      (sbomb_dir), a
+        ld      (fire_buttons), a
+        ld      (exp_seq_index), a
+        ld      (silo_targ_flags), a
+        ld      (city_targ_flags), a
+        ld      (icbm_move_ctr + 1), a
+        ld      (cities_destroyed), a
+        ld      hl, GSPAGE
+        ld      b, $aa
+.z:     ld      (hl), a
+        inc     hl
+        djnz    .z
+        ld      a, %11100000
+        ld      (live_silo_mask), a
+        ld      a, (play_mode_flag)
+        or      a
+        call    nz, DrawPlyrIndic
+        call    PreWaveMsgs
+        ld      c, 2
+.abm:   ld      b, 0
+        ld      hl, abms_left
+        add     hl, bc
+        ld      (hl), 10
+        push    bc
+        call    DrawAllAmmo
+        pop     bc
+        dec     c
+        jp      p, .abm
+        call    InitCrosshairs
+        ld      a, FN_PLAY_GAME
+        ld      (next_func_index), a
+        ld      a, FN_PAUSE
+        ld      (func_index), a
+        ld      a, 30
+        ld      (frame4_delay_ctr), a
+        ret
+
+PrepWaveScreen:
+        call    SetPaletteBlack
+        ld      a, (wave_num)           ; ClampWaveNum
+        cp      40
+        jr      c, .lt40
+        ld      a, 20
+        ld      (wave_num), a
+.lt40:  call    ClearVideo
+        call    DrawCityBkgnd
+        call    DrawCities
+        jp      SetColorPalette
+
+SetMultAndSpeed:
+        ld      a, (wave_num)
+        inc     a
+        srl     a
+        cp      6
+        jr      c, .lt6
+        ld      a, 6
+.lt6:   ld      (score_mult), a
+        ld      b, a
+        ld      hl, 0
+.mult:  ld      a, l
+        add     a, $25
+        daa
+        ld      l, a
+        ld      a, h
+        adc     a, 0
+        daa
+        ld      h, a
+        djnz    .mult
+        ld      (base_score_bcd), hl
+        ld      a, (wave_num)
+        cp      15
+        jr      c, .lt15
+        ld      a, 15
+.lt15:  ld      e, a
+        ld      d, 0
+        ld      hl, icbm_spd_frac_tbl - 1
+        add     hl, de
+        ld      a, (hl)
+        ld      (icbm_move_delay), a
+        ld      hl, icbm_spd_int_tbl - 1
+        add     hl, de
+        ld      a, (hl)
+        ld      (icbm_move_delay + 1), a
+        ld      a, e
+        cp      8
+        jr      c, .lt8
+        ld      e, 8
+.lt8:   ld      hl, flier_delay_w
+        add     hl, de
+        ld      a, (hl)
+        ld      (flier_fire_delay), a
+        ld      hl, flier_charge_w
+        add     hl, de
+        ld      a, (hl)
+        ld      (flier_charge_int), a
+        ld      (flier_charge_ctr), a
+        ret
+
+; (flier tables indexed by wave 1..8, wave 1 reads the bytes the arcade
+; finds in front of its tables)
+flier_delay_w:  db 0, $07, $80, $60, $40, $30, $20, $20, $10
+flier_charge_w: db 0, $10, $f0, $a0, $80, $80, $60, $40, $20
+
+PreWaveMsgs:
+        ld      a, (play_mode_flag)
+        or      a
+        jr      z, .nogame
+        call    PrintPlayerN
+        ld      a, $06
+        call    PrintMessagePr
+        ld      a, 2
+        ld      (num_fg), a
+        ld      a, (score_mult)
+        ld      bc, 88 * 256 + 112
+        call    DrawSmallNum
+        ld      a, $1e
+        call    PrintMessagePr
+        jr      .def
+.nogame:
+        call    TxscResetStream
+.def:   ld      a, (wave_num)
+        cp      4
+        jp      nc, PrintTopScores
+        ld      a, $15
+        call    PrintMessage
+        jp      PrintTopScores
+
+; Func $08
+F_EndOfWave:
+        call    EraseIncoming
+        call    HideCrosshairs
+        call    ZeroBcdAcc
+        xor     a
+        ld      (slot_index), a
+        ld      b, FN_WAVE_DONE_UPD
+        ld      a, (play_mode_flag)
+        or      a
+        jr      z, .set
+        ld      a, (abms_left)
+        ld      hl, abms_left + 1
+        or      (hl)
+        inc     hl
+        or      (hl)
+        jr      z, .noabm
+        ld      a, $07
+        call    PrintMessagePr
+        ld      b, FN_ABM_BONUS
+        jr      .set
+.noabm: call    LiveCities
+        jr      z, .set
+        ld      a, $07
+        call    PrintMessagePr
+        ld      b, FN_CITY_BONUS_CHK
+.set:   ld      a, b
+        ld      (func_index), a
+        ret
+
+; LiveCities - A = live_city_mask[cur player] (flags set). Keeps B.
+LiveCities:
+        ld      a, (cur_plyr_num)
+        ld      e, a
+        ld      d, 0
+        ld      hl, live_city_mask
+        add     hl, de
+        ld      a, (hl)
+        or      a
+        ret
+
+; Func $0a
+F_AbmBonusPts:
+        ld      hl, exp_seq_index
+        dec     (hl)
+        ret     p
+        ld      c, 2
+.silo:  ld      b, 0
+        ld      hl, abms_left
+        add     hl, bc
+        ld      a, (hl)
+        or      a
+        jr      z, .empty
+        dec     (hl)
+        ld      a, c
+        call    EraseAmmo
+        call    AddBcd5x
+        ld      a, 2
+        ld      bc, 64 * 256 + 128
+        call    PrintBcdNumber
+        ld      a, (slot_index)
+        add     a, a
+        add     a, a
+        add     a, 122
+        ld      b, a
+        ld      c, 130
+        ld      a, 7
+        call    DrawAmmoIcon
+        ld      hl, slot_index
+        inc     (hl)
+        ld      a, 5
+        ld      (exp_seq_index), a
+        ld      a, SFX_BONUS_PTS
+        jp      StartSfx
+.empty: dec     c
+        jp      p, .silo
+        ld      a, FN_CITY_BONUS_CHK
+        ld      (next_func_index), a
+        ld      b, 15
+        call    LiveCities
+        jr      z, .nocity
+        ld      b, 0
+.nocity:
+        ld      a, b
+        ld      (frame4_delay_ctr), a
+        call    AddBcdToScore
+        ld      a, FN_PAUSE
+        ld      (func_index), a
+        ret
+
+; Func $0c
+F_CityBonusChk:
+        ld      a, FN_WAVE_DONE_UPD
+        ld      (func_index), a
+        call    LiveCities
+        ld      hl, play_mode_flag
+        and     (hl)
+        ld      b, 0
+.cnt:   or      a
+        jr      z, .cdone
+        add     a, a
+        jr      nc, .cnt
+        inc     b
+        jr      .cnt
+.cdone: ld      a, b
+        or      a
+        ret     z
+        ld      (slot_index), a
+        xor     a
+        ld      (wave_icbm_count), a
+        ld      a, FN_CITY_BONUS_PTS
+        ld      (func_index), a
+        jp      ZeroBcdAcc
+
+; Func $0e
+F_CityBonusPts:
+        ld      hl, exp_seq_index
+        dec     (hl)
+        ret     p
+        call    LiveCities
+        ld      c, a                    ; city bits
+        ld      a, (slot_index)
+        ld      b, a
+        ld      e, 6
+.find:  dec     e
+        ld      d, 0
+        ld      hl, single_bits
+        add     hl, de
+        ld      a, c
+        and     (hl)
+        jr      z, .skip
+        dec     b
+.skip:  ld      a, b
+        or      a
+        jr      nz, .find
+        ld      a, e
+        call    EraseCity
+        ld      b, 3
+        call    AddBaseScoreX
+        ld      a, 2
+        ld      bc, 64 * 256 + 96
+        call    PrintBcdNumber
+        ld      a, (wave_icbm_count)
+        ld      b, a
+        inc     a
+        ld      (wave_icbm_count), a
+        ld      c, a
+        ld      a, b
+        add     a, a
+        add     a, a
+        add     a, a
+        add     a, a
+        add     a, c
+        add     a, 128
+        ld      b, a
+        ld      c, 96
+        ld      de, $0702
+        call    DrawCity
+        ld      a, SFX_BONUS_PTS
+        call    StartSfx
+        ld      a, 10
+        ld      (exp_seq_index), a
+        ld      hl, slot_index
+        dec     (hl)
+        ret     nz
+        ld      a, FN_WAVE_DONE_UPD
+        ld      (next_func_index), a
+        ld      a, FN_PAUSE
+        ld      (func_index), a
+        ld      a, 15
+        ld      (frame4_delay_ctr), a
+        jp      AddBcdToScore
+
+; Func $10
+F_WaveDoneUpdate:
+        ld      a, FN_PREP_WAVE
+        ld      (next_func_index), a
+        xor     a
+        ld      (frame4_delay_ctr), a
+        ld      a, FN_PAUSE
+        ld      (func_index), a
+        call    RebuildCities
+        ld      a, (num_cities)
+        ld      hl, num_cities + 1
+        or      (hl)
+        ld      hl, play_mode_flag
+        and     (hl)
+        jr      nz, .alive
+        ld      a, FN_HS_CHECK
+        ld      (func_index), a
+        ret
+.alive: ld      a, (num_players)
+        or      a
+        jr      z, .nodeath
+        ld      a, (cur_plyr_num)
+        ld      e, a
+        ld      d, 0
+        ld      hl, num_cities
+        add     hl, de
+        ld      a, (hl)
+        or      a
+        jr      nz, .nodeath
+        ld      a, $07
+        call    EraseMessageLine
+        ld      a, $09
+        call    EraseMessageLine
+        ld      a, $0e
+        call    PrintMessagePr
+        call    PrintPlayerN
+        ld      a, 15
+        ld      (frame4_delay_ctr), a
+.nodeath:
+        ld      a, (cur_plyr_num)
+        ld      (next_player), a
+.loop:  ld      a, (num_players)
+        or      a
+        jr      z, .single
+        ld      hl, next_player
+        cp      (hl)
+        jr      nz, .p1up
+        dec     (hl)
+        ld      hl, wave_num
+        inc     (hl)
+        jr      .chk
+.p1up:  inc     (hl)
+        jr      .chk
+.single:
+        ld      hl, wave_num
+        inc     (hl)
+.chk:   ld      a, (next_player)
+        ld      e, a
+        ld      d, 0
+        ld      hl, num_cities
+        add     hl, de
+        ld      a, (hl)
+        or      a
+        jr      z, .loop
+        ret
+
+; Func $06
+F_GameOver:
+        ld      b, FN_SHOW_HS
+        ld      a, (play_mode_flag)
+        or      a
+        jr      z, .nogame
+        ld      a, $06
+        ld      hl, color_palette
+        ld      (hl), a
+        inc     hl
+        ld      (hl), a
+        inc     hl
+        ld      (hl), a
+        inc     hl
+        ld      (hl), a
+        inc     hl
+        inc     hl
+        ld      (hl), a
+        inc     hl
+        ld      (hl), a
+        inc     hl
+        ld      (hl), a
+        ld      a, 4
+        ld      (score_color), a
+        call    PrintScores
+        ld      a, SFX_GAME_OVER
+        call    StartSfx
+        ld      b, FN_THE_END
+.nogame:
+        ld      a, b
+        ld      (func_index), a
+        xor     a
+        ld      (GSPAGE + $AB), a       ; "before" radius
+        ld      (num_players), a
+        ld      (play_mode_flag), a
+        ld      (start_keys), a         ; forget presses made during the game
+        inc     a
+        ld      (GSPAGE + $AA), a       ; current radius
+        ret
+
+; Func $12: THE END
+F_ShowEndTimes:
+        ld      a, (GSPAGE + $AA)
+        ld      (ex_r0), a
+        or      a
+        jr      z, .done
+        cp      109
+        jr      c, .chk
+        ld      a, 108
+        jr      .draw
+.chk:   ld      hl, GSPAGE + $AB
+        cp      (hl)
+        jr      nc, .exp
+        dec     a
+        jr      .draw
+.exp:   inc     a
+        push    af
+        cp      98
+        jr      nz, .notext
+        ld      a, $08
+        call    PrintMessagePr
+.notext:
+        ld      hl, ex_r0
+        dec     (hl)
+        pop     af
+.draw:  ld      (GSPAGE + $AA), a
+        ld      (ex_r1), a
+        ld      a, (ex_r0)
+        ld      (GSPAGE + $AB), a
+        ld      a, 128
+        ld      (ex_x), a
+        ld      a, 115
+        ld      (ex_y), a
+        jp      DrawExplosion
+.done:  ld      a, FN_SHOW_HS
+        ld      (func_index), a
+        jp      InitPokey
+
+RebuildCities:
+        ld      a, (play_mode_flag)
+        or      a
+        ret     z
+        call    CheckBonusCity
+        ld      a, (cur_plyr_num)
+        ld      e, a
+        ld      d, 0
+        ld      hl, num_cities
+        add     hl, de
+        ld      b, (hl)
+        ld      a, b
+        cp      6
+        jr      c, .le6
+        ld      b, 6
+.le6:   ld      hl, live_city_mask
+        add     hl, de
+        ld      a, (hl)
+.cnt:   or      a
+        jr      z, .cdone
+        add     a, a
+        jr      nc, .cnt
+        dec     b
+        jr      .cnt
+.cdone: ld      a, b
+        or      a
+        ret     z
+        ld      (rc_ctr), a
+.lp:    call    LiveCities
+        xor     %11111100
+        ld      c, 0
+        call    PickRndBit
+        call    LiveCities              ; HL = live_city_mask[p]
+        ld      b, 0
+        push    hl
+        ld      hl, single_bits
+        add     hl, bc
+        ld      a, (hl)
+        pop     hl
+        or      (hl)
+        ld      (hl), a
+        ld      hl, rc_ctr
+        dec     (hl)
+        jr      nz, .lp
+        ld      a, SFX_BONUS_CITY
+        call    StartSfx
+        ld      a, $05
+        call    PrintMessagePr
+        ld      a, 45
+        ld      (frame4_delay_ctr), a
+        ret
+
+EraseIncoming:
+        ld      a, (num_live_icbms)
+        ld      hl, num_live_bombs
+        or      (hl)
+        jr      z, .none
+        ld      a, 7
+        ld      (incoming_ctr), a
+.lp:    ld      a, (incoming_ctr)
+        add     a, 8
+        ld      (slot_index), a
+        SETIX
+        ld      a, (ix+CURY)
+        or      a
+        jr      z, .next
+        call    IsBombSlot
+        jr      nz, .bomb
+        call    EraseTrail
+        jr      .next
+.bomb:  call    EraseSmartBomb
+        xor     a
+        ld      (num_live_bombs), a
+        call    DisableBombSound
+.next:  ld      hl, incoming_ctr
+        dec     (hl)
+        jp      p, .lp
+.none:  call    InitPokey
+        ld      a, $0f
+        jp      EraseMessageLine
+
+;=============================================================================
+; High scores
+;=============================================================================
+; Func $18
+F_HighScoreCheck:
+        call    ScrubHighScores
+        ld      a, (play_mode_flag)
+        or      a
+        jr      nz, .chk
+        ld      a, FN_SHOW_HS
+        ld      (func_index), a
+        ret
+.chk:   ld      a, 1
+        ld      (new_high_flag), a
+        ld      c, 1                    ; player
+.plyr:  ld      e, 21
+.cmp:   ld      d, 0
+        ld      hl, hscore_scores + 2
+        add     hl, de
+        ld      b, 0
+        push    hl
+        ld      hl, cur_score_hi
+        add     hl, bc
+        ld      a, (hl)
+        pop     hl
+        cp      (hl)
+        jr      nz, .ne
+        dec     hl
+        push    hl
+        ld      hl, cur_score_md
+        add     hl, bc
+        ld      a, (hl)
+        pop     hl
+        cp      (hl)
+        jr      nz, .ne
+        dec     hl
+        push    hl
+        ld      hl, cur_score_lo
+        add     hl, bc
+        ld      a, (hl)
+        pop     hl
+        cp      (hl)
+.ne:    jr      z, .nothigher
+        jr      c, .nothigher           ; table >= current
+        call    InsertScore             ; E = 0 on return
+.nothigher:
+        ld      a, e
+        sub     3
+        ld      e, a
+        jr      nc, .cmp
+        dec     c
+        jp      p, .plyr
+        call    TxscResetStream
+        ld      a, (new_high_flag)
+        or      a
+        jp      p, .noh
+        call    SetColorPalette
+        jp      PrepEnterInitials
+.noh:   ld      a, FN_GAME_OVER
+        ld      (func_index), a
+        ret
+
+; InsertScore - C = player, E = slot * 3.  Returns E = 0.
+InsertScore:
+        ld      a, e
+        ld      (is_slot), a
+        ld      e, 0
+.lp:    ld      a, (is_slot)
+        cp      e
+        jr      nz, .move
+        ld      d, 0
+        ld      b, 0
+        ld      hl, cur_score_lo
+        add     hl, bc
+        ld      a, (hl)
+        ld      hl, hscore_scores
+        add     hl, de
+        ld      (hl), a
+        push    hl
+        ld      hl, cur_score_md
+        add     hl, bc
+        ld      a, (hl)
+        pop     hl
+        inc     hl
+        ld      (hl), a
+        push    hl
+        ld      hl, cur_score_hi
+        add     hl, bc
+        ld      a, (hl)
+        pop     hl
+        inc     hl
+        ld      (hl), a
+        ld      hl, hscore_initials
+        add     hl, de
+        ld      a, c
+        inc     a
+        ld      (hl), a
+        inc     hl
+        ld      (hl), $5b
+        inc     hl
+        ld      (hl), $5b
+        ld      e, 0
+        ld      a, $ff
+        ld      (new_high_flag), a
+        ret
+.move:  push    bc
+        push    de
+        ld      d, 0
+        ld      hl, hscore_scores
+        add     hl, de
+        ld      d, h
+        ld      e, l
+        ld      bc, 3
+        add     hl, bc
+        ldi
+        ldi
+        ldi
+        pop     de
+        push    de
+        ld      d, 0
+        ld      hl, hscore_initials
+        add     hl, de
+        ld      d, h
+        ld      e, l
+        ld      bc, 3
+        add     hl, bc
+        ldi
+        ldi
+        ldi
+        pop     de
+        pop     bc
+        inc     e
+        inc     e
+        inc     e
+        ld      a, e
+        cp      24
+        jr      c, .lp
+        ret
+
+PrepEnterInitials:
+        ld      e, 21
+.lp:    ld      d, 0
+        ld      hl, hscore_initials
+        add     hl, de
+        ld      a, (hl)
+        or      a
+        jr      z, .next
+        cp      3
+        jr      nc, .next
+        dec     a
+        ld      (cur_plyr_num), a
+        ld      a, e
+        ld      (cross_back_store + 7), a
+        call    ClearVideoPartial
+        call    PrintPlayerN
+        call    DrawPlyrIndic
+        call    PrintTopScores
+        ld      a, $09
+        call    PrintMessage
+        ld      a, $12
+        call    PrintMessage
+        ld      a, $13
+        call    PrintMessage
+        ld      a, $14
+        call    PrintMessage
+        ld      a, $ff
+        ld      (cross_back_store), a
+        xor     a
+        ld      (cross_xc), a
+        ld      (fire_buttons), a
+        ld      a, 2
+        ld      (last_cross_yc), a
+        ld      a, FN_ENTER_INITIALS
+        ld      (func_index), a
+        ret
+.next:  ld      a, e
+        sub     3
+        ld      e, a
+        jr      nc, .lp
+InitialsDone:
+        call    ClearVideoPartial
+        xor     a
+        ld      (cur_plyr_num), a
+        ld      a, FN_SHOW_HS
+        ld      (func_index), a
+        ret
+
+; Func $1a
+F_EnterInitials:
+        ld      hl, start_keys
+        ld      a, (hl)
+        ld      (hl), 0
+        and     3
+        jr      nz, InitialsDone
+        ld      a, (game_frame_ctr)
+        and     $0f
+        jr      nz, .get
+        ld      hl, cross_back_store
+        dec     (hl)
+        jr      z, InitialsDone
+.get:   call    JoyToDeltas
+        ld      a, (trk_h)
+        ld      hl, trk_v
+        add     a, (hl)
+        add     a, a
+        add     a, a
+        ld      c, a
+        jp      p, .pos
+        ld      hl, cross_xc
+        dec     (hl)
+.pos:   ld      hl, cross_frac
+        ld      a, c
+        add     a, (hl)
+        ld      (hl), a
+        ld      a, (cross_xc)
+        adc     a, 0
+        jp      p, .tst
+        ld      a, 26
+        jr      .got
+.tst:   cp      27
+        jr      c, .got
+        xor     a
+.got:   ld      (cross_xc), a
+        ld      a, (last_cross_yc)
+        ld      e, a
+        ld      d, 0
+        ld      hl, initial_pos_tbl
+        add     hl, de
+        ld      a, (hl)
+        ld      (ppc_x), a
+        ld      a, 176
+        ld      (ppc_y), a
+        ld      a, (cross_xc)
+        add     a, 'A'
+        call    PrintPaddedChar
+        ld      a, (fire_buttons)
+        and     $0f
+        ret     z
+        ld      a, (cross_back_store + 7)
+        ld      e, a
+        ld      d, 0
+        ld      hl, hscore_initials
+        add     hl, de
+        ld      a, (cross_xc)
+        add     a, 'A'
+        ld      (hl), a
+        inc     e
+        ld      a, e
+        ld      (cross_back_store + 7), a
+        ld      a, 132
+        ld      (cross_back_store), a
+        xor     a
+        ld      (fire_buttons), a
+        ld      (cross_xc), a
+        ld      hl, last_cross_yc
+        dec     (hl)
+        ret     p
+        jp      PrepEnterInitials
+
+initial_pos_tbl: db 130, 120, 110
+
+; PrintPaddedChar - A = ASCII, at (ppc_x, ppc_y); ppc_x += 10
+PrintPaddedChar:
+        call    GlyphForChar
+        ld      (gl_ptr), hl
+        ld      a, (ppc_x)
+        ld      (gl_x), a
+        add     a, 10
+        ld      (ppc_x), a
+        ld      a, (ppc_y)
+        ld      (gl_y), a
+        ld      a, 2
+        ld      (gl_fg), a
+        xor     a
+        ld      (gl_bg), a
+        ld      (gl_pres), a
+        inc     a
+        ld      (gl_hs), a
+        ld      (gl_vs), a
+        jp      DrawGlyph
+
+ScrubHighScores:
+        ld      hl, hscore_initials + 21
+        ld      b, 8
+.lp:    ld      a, (hl)
+        or      a
+        jr      z, .ok
+        cp      3
+        jr      nc, .ok
+        ld      (hl), $5b
+        inc     hl
+        ld      (hl), $5b
+        inc     hl
+        ld      (hl), $5b
+        dec     hl
+        dec     hl
+.ok:    dec     hl
+        dec     hl
+        dec     hl
+        djnz    .lp
+        ret
+
+; Func $1c
+F_ShowHighScores:
+        call    ClearVideoPartial
+        xor     a
+        ld      (cur_plyr_num), a
+        ld      (play_mode_flag), a
+        ld      (num_players), a
+        call    PrintTopScores
+        ld      a, $01
+        call    PrintMessage
+        ld      a, 192
+        ld      (hs_vert), a
+        call    SetColorPalette
+        call    ScrubHighScores
+        ld      a, 21
+        ld      (hs_idx), a
+.lp:    ld      a, (hs_idx)
+        ld      e, a
+        ld      d, 0
+        ld      hl, hscore_scores
+        add     hl, de
+        ld      a, (hl)
+        inc     hl
+        or      (hl)
+        inc     hl
+        or      (hl)
+        jr      z, .done
+        dec     hl
+        dec     hl
+        ld      de, bcd3_acc
+        ld      bc, 3
+        ldir
+        ld      a, (hs_vert)
+        ld      c, a
+        ld      b, 128
+        ld      a, 2
+        call    PrintBcdNumber
+        ld      a, 80
+        ld      (ppc_x), a
+        ld      a, (hs_vert)
+        ld      (ppc_y), a
+        ld      a, (hs_idx)
+        ld      e, a
+        ld      d, 0
+        ld      hl, hscore_initials
+        add     hl, de
+        ld      b, 3
+.ini:   push    bc
+        push    hl
+        ld      a, (hl)
+        call    PrintPaddedChar
+        pop     hl
+        pop     bc
+        inc     hl
+        djnz    .ini
+        ld      a, (hs_vert)
+        sub     10
+        ld      (hs_vert), a
+        ld      a, (hs_idx)
+        sub     3
+        ld      (hs_idx), a
+        jr      nc, .lp
+.done:  call    PrintBonusCityPts
+        ld      a, FN_SHOW_TITLE
+        ld      (next_func_index), a
+        ld      a, FN_PAUSE
+        ld      (func_index), a
+        ld      a, $ff
+        ld      (frame4_delay_ctr), a
+        ret
+
+PrintBonusCityPts:
+        ld      a, $1b
+        call    PrintMessage
+        ld      a, $19
+        call    PrintMessage
+        ld      a, $1a
+        call    PrintMessage
+        xor     a
+        ld      (bcd3_acc), a
+        ld      (bcd3_acc + 1), a
+        inc     a
+        ld      (bcd3_acc + 2), a       ; 100 -> "10000" with the "00"
+        ld      a, 2
+        ld      bc, 144 * 256 + 88
+        jp      PrintBcdNumber
+
+;=============================================================================
+; Scrolling text (attract mode), bottom 8 lines, drawn in the 3rd colour bit
+;=============================================================================
+TxscResetStream:
+        ld      a, $ff
+        ld      (txsc_credits), a
+        ret
+
+ScrollText:
+        ld      a, (game_frame_ctr)
+        rrca
+        ret     c
+        call    UpdateScrollText
+        ; shift the 3rd-bit plane of lines 7..0 one pixel to the left,
+        ; feeding in 1s (city background colour) on the right
+        ld      hl, BIT3PLANE + 7 * 32 + 31
+        ld      c, 8
+.b3row: scf
+        ld      b, 32
+.b3:    rl      (hl)
+        dec     hl
+        djnz    .b3
+        dec     c
+        jr      nz, .b3row
+        ; re-derive the TVC pixels: pixels showing colour 0/1 take the new
+        ; 3rd bit, anything else (2bpp drawing) stays where it is
+        ld      c, 7
+.row:   push    bc
+        ld      h, TB_ROWLO >> 8
+        ld      l, c
+        ld      e, (hl)
+        inc     h
+        ld      d, (hl)                 ; DE = TVC row start
+        ld      a, c
+        rrca
+        rrca
+        rrca
+        ld      l, a
+        ld      h, BIT3PLANE >> 8       ; HL = 3rd-bit row (y < 8)
+        ld      b, 32
+.byte:  push    bc
+        ld      a, (hl)
+        and     $f0
+        ld      b, a
+        call    .merge
+        ld      a, (hl)
+        add     a, a
+        add     a, a
+        add     a, a
+        add     a, a
+        ld      b, a
+        call    .merge
+        inc     hl
+        pop     bc
+        djnz    .byte
+        pop     bc
+        dec     c
+        jp      p, .row
+        ret
+; .merge - B = four 3rd bits (high nibble), (DE) = TVC byte; DE++
+.merge: ld      a, (de)
+        and     $0f
+        add     a, a
+        add     a, a
+        add     a, a
+        add     a, a
+        or      $0f                     ; keep mask
+        ld      c, a
+        ld      a, (de)
+        and     c
+        push    af
+        ld      a, c
+        cpl
+        and     b
+        ld      c, a
+        pop     af
+        or      c
+        ld      (de), a
+        inc     de
+        ret
+
+UpdateScrollText:
+        xor     a
+        ld      (cur_plyr_num), a
+        ld      a, $02                  ; free play: always 2 credits (BCD)
+        ld      hl, txsc_credits
+        cp      (hl)
+        jr      z, .same
+        ld      (hl), a
+        xor     a
+        ld      (txsc_out_idx), a
+        call    SetBottomBit3
+        xor     a
+        ld      (txsc_char_delay), a
+        ld      (txsc_msg_offset), a
+.same:  ld      a, (txsc_char_delay)
+        or      a
+        jr      z, .draw
+        dec     a
+        ld      (txsc_char_delay), a
+        ret
+.draw:  ld      a, (txsc_out_idx)
+        ld      e, a
+        ld      d, 0
+        ld      hl, txsc_spec_tbl
+        add     hl, de
+        ld      a, (hl)
+        ld      hl, txsc_msg_tbl
+        add     hl, de
+        or      a
+        ld      a, (hl)
+        jr      nz, .spec
+        call    TxscDrawChar
+        jr      .drawn
+.spec:  ld      a, (txsc_credits)       ; special #1: number of credits
+        call    TxscPrintBcd
+.drawn: ld      a, (txsc_char_delay)
+        cp      $ff
+        ret     nz
+        ld      a, (txsc_out_idx)
+        ld      e, a
+        ld      d, 0
+        ld      hl, txsc_inter_del_tbl
+        add     hl, de
+        ld      a, (hl)
+        ld      (txsc_char_delay), a
+        inc     e
+        ld      hl, txsc_spec_tbl
+        add     hl, de
+        ld      a, (hl)
+        cp      3
+        ld      a, e
+        jr      nz, .n3
+        ld      hl, txsc_msg_tbl
+        add     hl, de
+        ld      a, (hl)
+.n3:    ld      (txsc_out_idx), a
+        ret
+
+txsc_msg_tbl:   db $03, $0d, $29, $1e, $00
+txsc_spec_tbl:  db $00, $00, $01, $00, $03
+txsc_inter_del_tbl: db $20, $08, $20, $20, $20
+
+TxscPrintBcd:
+        ld      c, a
+        ld      a, (txsc_msg_offset)
+        or      a
+        jr      z, .first
+        ld      a, $ff
+        ld      (txsc_char_delay), a
+        xor     a
+        ld      (txsc_msg_offset), a
+        ld      a, c
+        jr      .nib
+.first: ld      a, 7
+        ld      (txsc_char_delay), a
+        ld      hl, txsc_msg_offset
+        inc     (hl)
+        ld      a, c
+        rrca
+        rrca
+        rrca
+        rrca
+        and     $0f
+        ret     z
+.nib:   and     $0f
+        cp      10
+        ret     nc
+        add     a, '0'
+        jr      DrawTxscChar2
+
+; TxscDrawChar - A = message index
+TxscDrawChar:
+        ld      e, a
+        ld      d, 0
+        ld      hl, msgs_en + 1
+        add     hl, de
+        add     hl, de
+        add     hl, de
+        ld      a, (hl)
+        inc     hl
+        ld      h, (hl)
+        ld      l, a
+        ld      a, (txsc_msg_offset)
+        ld      e, a
+        inc     a
+        ld      (txsc_msg_offset), a
+        ld      a, 7
+        ld      (txsc_char_delay), a
+        add     hl, de
+        ld      a, (hl)
+        or      a
+        jp      p, DrawTxscChar2
+        ld      a, $ff
+        ld      (txsc_char_delay), a
+        xor     a
+        ld      (txsc_msg_offset), a
+        ld      a, (hl)
+DrawTxscChar2:
+        call    GlyphForChar
+        ld      (gl_ptr), hl
+        ld      a, 252
+        ld      (gl_x), a
+        ld      a, 3
+        ld      (gl_y), a
+        xor     a
+        ld      (gl_pres), a
+        ld      (gl_fg), a
+        inc     a
+        ld      (gl_bg), a
+        ld      (gl_hs), a
+        ld      (gl_vs), a
+        jp      DrawGlyph
+
+; SetBottomBit3 - lines 7..0 to the city background colour (3rd bit set)
+SetBottomBit3:
+        ld      hl, BIT3PLANE
+        ld      de, BIT3PLANE + 1
+        ld      bc, 8 * 32 - 1
+        ld      (hl), $ff
+        ldir
+        ld      c, 7
+.row:   ld      h, TB_ROWLO >> 8
+        ld      l, c
+        ld      e, (hl)
+        inc     h
+        ld      d, (hl)
+        ex      de, hl
+        ld      b, 64
+.b:     ld      a, (hl)                 ; slot 0 -> slot 1 (low nibble clear)
+        and     $0f
+        add     a, a
+        add     a, a
+        add     a, a
+        add     a, a
+        cpl
+        and     $f0
+        or      (hl)
+        ld      (hl), a
+        inc     hl
+        djnz    .b
+        dec     c
+        jp      p, .row
+        ret
+
+;=============================================================================
+; Message tables (English)
+;=============================================================================
+msg_size_tbl:
+        db $11,$11,$11,$11,$11,$11,$11,$11
+        db $3a,$21,$11,$11,$11,$11,$11,$11
+        db $11,$11,$11,$11,$11,$11,$11,$11
+        db $11,$11,$11,$11,$44,$44,$11,$11
+        db $11,$11,$11,$11,$11,$11,$11,$11
+msg_vert_tbl:
+        db $90,$d0,$03,$03,$03,$40,$70,$a0
+        db $a0,$80,$40,$40,$40,$03,$a0,$03
+        db $03,$03,$70,$60,$50,$38,$03,$03
+        db $03,$58,$58,$58,$a0,$70,$03,$70
+        db $90,$70,$90,$80,$80,$40,$34,$80
+msgs_en:
+        db 96 : dw s_player             ; $00
+        db 84 : dw s_high_scores        ; $01
+        db 6 : dw s_game_over           ; $02
+        db 144 : dw s_press_start       ; $03
+        db 120 : dw s_insert_coins      ; $04
+        db 92 : dw s_bonus_city         ; $05
+        db 104 : dw s_x_points          ; $06
+        db 80 : dw s_bonus_points       ; $07
+        db 54 : dw s_the_end            ; $08
+        db 44 : dw s_great_score        ; $09
+        db 64 : dw s_free_play          ; $0a
+        db 64 : dw s_free_play          ; $0b
+        db 64 : dw s_free_play          ; $0c
+        db 176 : dw s_credits           ; $0d
+        db 92 : dw s_game_over          ; $0e
+        db 12 : dw s_out                ; $0f
+        db 116 : dw s_out               ; $10
+        db 232 : dw s_out               ; $11
+        db 56 : dw s_enter_initials     ; $12
+        db 4 : dw s_spin_ball           ; $13
+        db 4 : dw s_press_fire          ; $14
+        db 56 : dw s_defend_cities      ; $15
+        db 12 : dw s_low                ; $16
+        db 116 : dw s_low               ; $17
+        db 232 : dw s_low               ; $18
+        db 104 : dw s_every             ; $19
+        db 200 : dw s_x_points + 2      ; $1a
+        db 16 : dw s_bonus_city         ; $1b
+        db 32 : dw s_missile            ; $1c
+        db 32 : dw s_command            ; $1d
+        db 80 : dw s_atari              ; $1e
+        db 92 : dw s_free_play          ; $1f-$24 (self test, unused)
+        db 92 : dw s_free_play
+        db 92 : dw s_free_play
+        db 92 : dw s_free_play
+        db 92 : dw s_free_play
+        db 92 : dw s_free_play
+        db 64 : dw s_free_play          ; $25
+        db 80 : dw s_defend_cities + 13 ; $26
+
+s_player:       db "PLAYE", 'R' | $80
+s_game_over:    db "GAME OVE", 'R' | $80
+s_press_start:  db "PRESS STAR", 'T' | $80
+s_insert_coins: db "INSERT COIN", 'S' | $80
+s_bonus_city:   db "BONUS CIT", 'Y' | $80
+s_bonus_points: db "BONUS POINT", 'S' | $80
+s_the_end:      db "THE EN", 'D' | $80
+s_credits:      db "CREDITS", ':' | $80
+s_great_score:  db "GREAT SCOR", 'E' | $80
+s_enter_initials: db "ENTER YOUR INITIAL", 'S' | $80
+s_spin_ball:    db "MOVE JOYSTICK TO CHANGE LETTER", 'S' | $80
+s_press_fire:   db "PRESS ANY FIRE SWITCH TO SELEC", 'T' | $80
+s_high_scores:  db "HIGH SCORE", 'S' | $80
+s_defend_cities: db "DEFEND       CITIE", 'S' | $80
+s_low:          db "LO", 'W' | $80
+s_out:          db "OU", 'T' | $80
+s_atari:        db "ATARI @? 198", '0' | $80
+s_missile:      db "MISSIL", 'E' | $80
+s_command:      db "COMMAN", 'D' | $80
+s_every:        db "EVER", 'Y' | $80
+s_free_play:    db "FREE PLA", 'Y' | $80
+s_x_points:     db "X POINT", 'S' | $80
+
+;=============================================================================
+; High score table: 8 entries, lowest first (3 ASCII initials, 3 BCD bytes)
+;=============================================================================
+city_bk_data:
+        db $0c,$0d,$1d,$1e,$75,$76,$81,$82,$e9,$ea,$fa,$fb,$ff
+        db $0b,$0e,$1c,$1f,$75,$77,$80,$83,$e7,$ea,$f9,$fc,$ff
+        db $0a,$20,$74,$84,$e6,$fd,$ff
+        db $09,$21,$73,$84,$e6,$fe,$ff
+        db $08,$22,$73,$85,$e5,$fe,$ff
+        db $06,$23,$72,$85,$e4,$fe,$ff
+        db $05,$23,$71,$86,$ac,$bb,$e3,$fe,$ff
+        db $04,$24,$38,$39,$70,$87,$ab,$bc,$e2,$fe,$ff
+        db $03,$25,$37,$3a,$6f,$87,$aa,$bd,$e1,$ff,$ff
+        db $01,$26,$32,$3b,$6b,$98,$a8,$bd,$df,$ff,$ff
+        db $00,$3c,$49,$58,$67,$c0,$de,$fe,$ff
+        db $00,$5a,$65,$ff,$ff
+        db $00,$5c,$64,$ff,$ff
+        db $00,$ff,$ff
+        db $fe                                   ; end-of-table sentinel
+
+hscore_initials: db "GJLDEWJEDMJPRDASRCDLSDFT"
+hscore_scores:
+        db      $50,$69,$00, $05,$70,$00, $50,$71,$00, $00,$72,$00
+        db      $50,$72,$00, $30,$73,$00, $95,$74,$00, $00,$75,$00
+
+;=============================================================================
+; Variables
+;=============================================================================
+num_fg:         db 2
+msg_h:          db 0
+msg_v:          db 0
+pz_flag:        db 0
+ec_x:           db 0
+ec_nb:          db 0
+ec_y:           db 0
+ec_rows:        db 0
+ec_cnt:         db 0
+ufi_ctr:        db 0
+da_col:         db 0
+da_cnt:         db 0
+dcs_ctr:        db 0
+dct_c0:         db 0
+dct_c1:         db 0
+dct_x:          db 0
+dct_y:          db 0
+dct_n:          db 0
+cb_end:         db 0
+dte_i:          db 0
+rc_ctr:         db 0
+new_high_flag:  db 0
+is_slot:        db 0
+ppc_x:          db 0
+ppc_y:          db 0
+hs_vert:        db 0
+hs_idx:         db 0
+txsc_credits:   db $ff
+txsc_out_idx:   db 0
+txsc_char_delay: db 0
+txsc_msg_offset: db 0

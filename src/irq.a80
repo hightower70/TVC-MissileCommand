@@ -1,0 +1,694 @@
+;=============================================================================
+; irq.a80 - own raster interrupt: two palette bands, colour cycling, input
+;
+; Page 0 is RAM, so $0038 holds a JP to our handler: it runs in the game
+; paging without the ROM stub and leaves with POP AF / EI / RET.
+;
+; Two IRQs per frame (CRTC cursor-position interrupt), plus the noise rows
+; while a noise sound plays (see sound.a80):
+;   SPLIT  (just above the ground, arcade line 25): ground palette
+;   BOTTOM (end of frame):  sky palette for the next frame, plus the work the
+;          arcade does in its VBLANK IRQ: exec flag, 1UP flash counter,
+;          palette colour cycling, and the controls.
+;=============================================================================
+
+; --- Split position (palette change between TVC rows 212 and 213). ---
+SPLIT_Y         equ 208
+SPLIT_CHARNO    equ SPLIT_Y / 4
+SPLIT_RPOS      equ SPLIT_CHARNO * 64 + 63       ; Xpos = 63 (never 0)
+SPLIT_ROW       equ SPLIT_CHARNO                 ; character row 52
+
+; --- Bottom / vblank position (CRTC default: line 239). ---
+BOTTOM_ROW      equ 59
+FRAME_ROWS      equ 78                           ; character rows per frame
+SND_RESET_PORT  equ $5B                          ; IN: restart the sound divider
+
+; --- Controls ---
+JOY_ROW         equ 8                            ; built-in joystick / cursor keys
+JOY_UP          equ 1
+JOY_DOWN        equ 2
+JOY_FIRE        equ 3
+JOY_ACCEL       equ 4
+JOY_RIGHT       equ 5
+JOY_LEFT        equ 6
+
+; fire_buttons bits (arcade %00000LCR plus our "nearest silo" bit)
+FIRE_R          equ $01
+FIRE_C          equ $02
+FIRE_L          equ $04
+FIRE_AUTO       equ $08
+
+;-----------------------------------------------------------------------------
+; InstallIRQ - put a jump at $0038 (page 0 is RAM in the game paging), arm
+; the split, enable interrupts.  The jump's target is patched to the
+; handler of the next interrupt: EvISR, NzISR or GapISR.
+;-----------------------------------------------------------------------------
+ISR_TARGET      equ $0039
+
+InstallIRQ:
+        di
+        exx
+        ld      hl, $ACE1                        ; noise LFSR (see NzISR)
+        exx
+        ld      a, $C3                           ; jp nn
+        ld      ($0038), a
+        ld      hl, EvISR
+        ld      (ISR_TARGET), hl
+        ld      (IT_VECTOR_ADDR), hl             ; (in case the ROM stub runs)
+        xor     a
+        ld      (noise_k), a
+        ld      (gap_left), a
+        ld      a, SPLIT_ROW
+        ld      (irq_ev_row), a
+        call    ArmRow
+        xor     a
+        out     (IRQ_CLEAR_PORT), a
+        ei
+        ret
+
+;-----------------------------------------------------------------------------
+; The CRTC cursor interrupt is re-armed every time to the next of:
+;   SPLIT_ROW  : ground palette                                    (EvISR)
+;   BOTTOM_ROW : sky palette for the next frame, plus the work the arcade
+;                does in its VBLANK IRQ (exec flag, 1UP flash, colour
+;                cycling, controls) and the sound engine           (EvISR)
+;   nz_next    : while a noise effect plays, every noise_k-th character row
+;                (4 pixel lines, 256 us) a random 0 / volume sample (NzISR)
+; In the vertical blank (rows 60..77) the CRTC gives no interrupt, so there
+; the sound generator's timer, started by the bottom handler, gives the
+; noise samples (GapISR); it stops a row before the next frame begins.
+;-----------------------------------------------------------------------------
+
+; ---- noise row ----
+; NzISR and GapISR run only without the serial-mouse timer, which is the
+; only other user of the shadow registers: HL' holds the noise LFSR, and
+; while noise rows are armed (NzSetup) DE' = CRTC cursor address of the next
+; noise row (row * 64 + 63), B' = noise rows left before the palette row.
+; The LFSR's new bit 0 is the carry out of ADD HL,HL (the tap value $2D is
+; odd), so the sample is chosen by that carry; the levels are patched in
+; (NzLevels).  CRTC register 15 is left selected by every writer, so when the
+; high byte of the address stays the same only R15 is written.
+NzISR:
+        push    af
+        out     (IRQ_CLEAR_PORT), a
+        exx
+        add     hl, hl
+        jr      c, .on
+.off:   ld      a, 0                             ; (patched) nz_off
+        out     ($06), a
+.adv:   ld      a, e                             ; next row: + k * 64
+.lo:    add     a, 0                             ; (patched) (k & 3) << 6
+        ld      e, a
+        ld      a, d
+.hi:    adc     a, 0                             ; (patched) k >> 2
+        dec     b
+        jr      z, .ev                           ; the palette row comes first
+        cp      d
+        jr      nz, .r14
+        ld      a, e
+        out     (CRTC_DATA), a                   ; R15 (still selected)
+        exx
+        pop     af
+        ei
+        ret
+.on:    ld      a, l
+        xor     $2D
+        ld      l, a
+.onv:   ld      a, 0                             ; (patched) nz_on
+        out     ($06), a
+        jp      .adv
+.r14:   ld      d, a
+        ld      a, 14
+        out     (CRTC_ADDRESS), a
+        ld      a, d
+        out     (CRTC_DATA), a
+        ld      a, 15
+        out     (CRTC_ADDRESS), a
+        ld      a, e
+        out     (CRTC_DATA), a
+        exx
+        pop     af
+        ei
+        ret
+.ev:    ld      d, a                             ; nz_next = row of DE
+        ld      a, e
+        rlca
+        rlca
+        and     3
+        ld      c, a
+        ld      a, d
+        add     a, a
+        add     a, a
+        or      c
+        ld      (nz_next), a
+        ld      de, EvISR
+        ld      (ISR_TARGET), de
+        ld      a, (irq_ev_row)
+        rrca                                     ; ArmRow, inline
+        rrca
+        ld      b, a
+        ld      a, 14
+        out     (CRTC_ADDRESS), a
+        ld      a, b
+        and     $3F
+        out     (CRTC_DATA), a
+        ld      a, 15
+        out     (CRTC_ADDRESS), a
+        ld      a, b
+        or      $3F
+        out     (CRTC_DATA), a
+        exx
+        pop     af
+        ei
+        ret
+
+; NzSetup - after the first noise row after the split is armed (EvISR,
+; interrupts off): DE' = its cursor address, B' = noise rows before the
+; bottom (nz_a2, nz_c2, from SoundOutput, which also sets them up for the
+; rows after the bottom).
+; Registers preserved but A, F.
+NzSetup:
+        xor     a
+        ld      (nz_due), a
+        exx
+        ld      a, (nz_c2)
+        ld      b, a
+        ld      de, (nz_a2)
+        exx
+        ret
+
+; NzAddr - DE = cursor address of row A (row * 64 + 63)
+NzAddr:
+        rrca
+        rrca
+        ld      e, a
+        and     $3F
+        ld      d, a
+        ld      a, e
+        or      $3F
+        ld      e, a
+        ret
+
+nz_due:         db 0                             ; NzSetup after ArmRow
+nz_c1:          db 0                             ; noise rows nz_first .. < split
+nz_c2:          db 0                             ; noise rows split < .. < bottom
+nz_a2:          dw 0                             ; cursor address of the first of them
+
+; NzLevels - patch nz_on / nz_off into NzISR and GapISR
+NzLevels:
+        push    af
+        ld      a, (nz_on)
+        ld      (NzISR.onv + 1), a
+        ld      (GapISR.gon + 1), a
+        ld      a, (nz_off)
+        ld      (NzISR.off + 1), a
+        ld      (GapISR.goff + 1), a
+        pop     af
+        ret
+
+; ---- timer sample in the vertical blank ----
+GapISR:
+        push    af
+        out     (IRQ_CLEAR_PORT), a
+        exx
+        add     hl, hl
+        jr      nc, .g1
+        ld      a, l
+        xor     $2D
+        ld      l, a
+        exx
+.gon:   ld      a, 0                             ; (patched) nz_on
+        out     ($06), a
+        jr      .g2
+.g1:    exx
+.goff:  ld      a, 0                             ; (patched) nz_off
+        out     ($06), a
+.g2:    ld      a, (gap_left)
+        or      a
+        jr      z, .last                         ; (stopped meanwhile)
+        dec     a
+        ld      (gap_left), a
+        jr      z, .last
+        pop     af
+        ei
+        ret
+.last:  push    hl
+        xor     a
+        ld      (gap_left), a
+        out     ($05), a                         ; timer off
+        ld      hl, (gap_next)                   ; the CRTC handler again
+        ld      (ISR_TARGET), hl
+        pop     hl
+        pop     af
+        ei
+        ret
+
+; ---- palette rows ----
+EvISR:
+        push    af
+        push    hl
+        out     (IRQ_CLEAR_PORT), a
+        push    bc
+        ld      c, PAL0
+        ld      a, (irq_ev_row)
+        cp      BOTTOM_ROW
+        jr      z, .bottom
+
+        ; ---- split: ground palette ----
+        ld      hl, gpal
+        outi
+        inc     c
+        outi
+        inc     c
+        outi
+        inc     c
+        outi
+        ld      a, BOTTOM_ROW
+        ld      (irq_ev_row), a
+        pop     bc
+        ld      a, TK_AFTER_SPLIT
+        call    TimerOn
+        ; a noise sample due on this row too
+        ld      a, (noise_k)
+        or      a
+        jp      z, .arm
+        ld      (nz_due), a                      ; NzSetup after ArmRow
+        ld      hl, nz_next
+        ld      a, SPLIT_ROW
+        cp      (hl)
+        jr      nz, .arm
+        ld      a, (noise_k)
+        add     a, (hl)
+        ld      (hl), a
+        jr      .arm
+
+.bottom:
+        ld      hl, spal
+        outi
+        inc     c
+        outi
+        inc     c
+        outi
+        inc     c
+        outi
+        ld      a, SPLIT_ROW
+        ld      (irq_ev_row), a
+        push    de
+        push    ix
+        ; noise in the vertical blank: start the generator's timer, k rows
+        ; per interrupt, for as many samples as end before the next frame
+        ld      a, (noise_k)
+        or      a
+        jr      z, .nogap
+        ld      a, (nz_gapJ)
+        or      a
+        jr      z, .nogap
+        ld      (gap_left), a
+        ld      hl, GapISR
+        ld      (ISR_TARGET), hl
+        ld      a, (nz_p04)
+        out     ($04), a
+        ld      a, (nz_p05)
+        out     ($05), a
+        in      a, (SND_RESET_PORT)              ; restart the divider now
+.nogap: ld      a, TK_AFTER_BOTTOM
+        call    TimerOn
+        ei                                       ; let the timer in
+
+        ld      hl, irq_counter
+        inc     (hl)
+        ld      hl, exec_flag
+        inc     (hl)
+        ld      a, (indic_phase_counter)
+        or      a
+        jr      z, .nodec
+        dec     a
+        ld      (indic_phase_counter), a
+.nodec:
+        ; colour cycling: entries whose bit is set in color_cyc_mask (bit7 =
+        ; entry 7 ... bit0 = entry 0) are incremented every frame
+        ld      a, (color_cyc_mask)
+        ld      e, a
+        ld      hl, color_palette + 7
+        ld      b, 8
+.cyc:   sla     e
+        jr      nc, .nocyc
+        inc     (hl)
+.nocyc: dec     hl
+        djnz    .cyc
+        call    BuildHwPalettes
+        call    ReadControls
+        call    SoundFrame
+        di
+        ld      a, (nz_first)                    ; noise rows of the next frame
+        ld      (nz_next), a
+        pop     ix
+        pop     de
+        pop     bc
+
+        ; ---- next interrupt: the palette row or the next noise row ----
+.arm:   ld      a, (pl_active)                   ; the poll rows arm themselves
+        or      a
+        jr      nz, .parm
+        ld      hl, EvISR
+        ld      a, (noise_k)
+        or      a
+        ld      a, (irq_ev_row)
+        jr      z, .set
+        push    hl
+        ld      hl, nz_next
+        cp      (hl)
+        pop     hl
+        jr      c, .set
+        jr      z, .set                          ; same row: EvISR
+        ld      a, (nz_next)
+        ld      hl, NzISR
+.set:   push    af
+        ld      a, (tk_active)
+        push    hl
+        ld      hl, gap_left
+        or      (hl)
+        pop     hl
+        jr      z, .now
+        ld      (gap_next), hl                   ; GapISR installs it at the end
+        jr      .tgt
+.now:   ld      (ISR_TARGET), hl
+.tgt:   pop     af
+        call    ArmRow                           ; (first: the row may be close)
+        ld      a, (nz_due)
+        or      a
+        call    nz, NzSetup
+.parm:  pop     hl
+        pop     af
+        ei
+        ret
+
+; RearmIRQ - restart the interrupt chain at the bottom row (watchdog)
+RearmIRQ:
+        di
+        xor     a
+        ld      (gap_left), a
+        ld      (tk_active), a
+        ld      (pl_active), a
+        ld      a, (snd_timer)
+        or      a
+        jr      z, .r0
+        ld      a, TK_P05                        ; (keep the baud clock)
+.r0:    out     ($05), a
+        ld      hl, EvISR
+        ld      (ISR_TARGET), hl
+        ld      a, BOTTOM_ROW
+        ld      (irq_ev_row), a
+        call    ArmRow
+        out     (IRQ_CLEAR_PORT), a
+        ei
+        ret
+
+; TimerOn - with a serial mouse (snd_timer): restart the sound generator's
+; divider and let A of its interrupts in (tk_handler) before the next raster
+; interrupt. The last one is due at least ~1000 cycles before it, so the two
+; never share the request latch:
+;   split -> bottom:  7 rows = 5609 cycles, 3 ticks (3888)
+;   bottom -> split: 71 rows = 56891 cycles, 42 ticks (54432)
+TK_AFTER_SPLIT  equ 3
+TK_AFTER_BOTTOM equ 42
+
+TimerOn:
+        push    af
+        ld      a, (snd_timer)
+        or      a
+        jr      z, .no
+        ld      a, (tk_handler)                  ; playing: timer
+        cp      TkSil & $FF
+        jr      nz, .tm
+        ld      a, (tk_handler + 1)
+        cp      TkSil >> 8
+        jr      nz, .tm
+        push    hl                               ; silent, but an effect or the
+        push    bc                               ;   engine sound is queued: the
+        ld      hl, audio_indices                ;   timer too, so that the sound
+        ld      b, 8                             ;   code can start it at once
+        xor     a
+.q:     or      (hl)
+        inc     hl
+        djnz    .q
+        ld      hl, engine_sfx_flags
+        or      (hl)
+        pop     bc
+        pop     hl
+        jr      z, .poll                         ; nothing: poll from raster rows
+.tm:    pop     af
+        exx
+        ld      c, a                             ; C' = ticks (see TkSil)
+        exx
+        ld      a, 1
+        ld      (tk_active), a
+        ld      a, TK_P05_IRQ
+        out     ($05), a
+        in      a, (SND_RESET_PORT)
+        push    hl
+        ld      hl, (ISR_TARGET)
+        ld      (gap_next), hl                   ; (EvISR's .arm may change it)
+        ld      hl, (tk_handler)
+        ld      (ISR_TARGET), hl
+        pop     hl
+        ret
+.no:    pop     af
+        ret
+.poll:  pop     af
+        push    hl
+        push    bc
+        call    PollUart
+        pop     bc
+        ld      a, (irq_ev_row)
+        cp      SPLIT_ROW
+        jr      nz, .px                          ; split -> bottom: 7 rows, no poll
+        ; bottom -> split: poll rows PL_ROW1 and PL_ROW2 of the next frame,
+        ; armed now (the frame's work may take long)
+        ld      a, 1
+        ld      (pl_active), a
+        ld      a, PL_ROW2
+        ld      (pl_next), a
+        ld      hl, PlISR
+        ld      (ISR_TARGET), hl
+        ld      a, PL_ROW1
+        call    ArmRow
+.px:    pop     hl
+        ret
+
+; Poll rows while silent with a serial mouse (a byte every 7.5 ms at 1200
+; baud): bottom (row 59) -> 6 -> 29 -> split (52): at most 25 rows = 6.4 ms
+; between two polls.
+PL_ROW1         equ 6
+PL_ROW2         equ 29
+
+PlISR:
+        push    af
+        push    hl
+        out     (IRQ_CLEAR_PORT), a
+        push    bc
+        call    PollUart
+        pop     bc
+        ld      a, (pl_next)
+        cp      SPLIT_ROW
+        jr      z, .last
+        ld      a, SPLIT_ROW
+        ld      (pl_next), a
+        ld      a, PL_ROW2
+        call    ArmRow
+        jr      .x
+.last:  xor     a
+        ld      (pl_active), a
+        ld      hl, EvISR
+        ld      (ISR_TARGET), hl
+        ld      a, SPLIT_ROW
+        call    ArmRow
+.x:     pop     hl
+        pop     af
+        ei
+        ret
+
+pl_active:      db 0                             ; 1: poll rows armed
+pl_next:        db 0
+
+; ArmRow - A = character row (0..59): interrupt at its cursor line
+ArmRow:
+        rrca
+        rrca
+        ld      l, a                             ; row >> 2 | (row & 3) << 6
+        ld      a, 14
+        out     (CRTC_ADDRESS), a
+        ld      a, l
+        and     $3F
+        out     (CRTC_DATA), a
+        ld      a, 15
+        out     (CRTC_ADDRESS), a
+        ld      a, l
+        or      $3F                              ; Xpos = 63
+        out     (CRTC_DATA), a
+        ret
+
+;-----------------------------------------------------------------------------
+; BuildHwPalettes - convert the arcade palette (8 entries, %xxxxRGBx with
+; inverted RGB) into the two TVC band palettes.
+;-----------------------------------------------------------------------------
+BuildHwPalettes:
+        ld      hl, color_palette
+        ld      de, spal
+        ; sky: entries 0, 2, 4, 6
+        ld      a, (hl)
+        call    ArcToTvc
+        ld      (de), a
+        ld      (gpal), a                        ; ground slot 0 = entry 0
+        inc     de
+        inc     hl
+        ld      a, (hl)                          ; entry 1 -> ground slot 1
+        call    ArcToTvc
+        ld      (gpal + 1), a
+        inc     hl
+        ld      a, (hl)                          ; entry 2
+        call    ArcToTvc
+        ld      (de), a
+        inc     de
+        inc     hl
+        ld      a, (hl)                          ; entry 3 -> ground slot 3
+        call    ArcToTvc
+        ld      (gpal + 3), a
+        inc     hl
+        ld      a, (hl)                          ; entry 4
+        call    ArcToTvc
+        ld      (de), a
+        inc     de
+        ld      b, a
+        ld      a, (ground_flash)
+        or      a
+        jr      z, .nf
+        ld      a, b
+        ld      (gpal + 3), a                    ; ground explosion: flash slot 3
+.nf:    inc     hl
+        inc     hl
+        ld      a, (hl)                          ; entry 6
+        call    ArcToTvc
+        ld      (de), a
+        inc     hl
+        ld      a, (hl)                          ; entry 7 -> ground slot 2
+        call    ArcToTvc
+        ld      (gpal + 2), a
+        ret
+
+; A = arcade colour byte -> A = TVC palette port value
+ArcToTvc:
+        push    hl
+        rrca
+        and     7
+        ld      hl, arc_rgb_tvc
+        add     a, l
+        ld      l, a
+        jr      nc, .nc
+        inc     h
+.nc:    ld      a, (hl)
+        pop     hl
+        ret
+
+; index = %RGB with 1 = OFF (arcade inverted RGB)
+arc_rgb_tvc:
+        db      COL_WHITE + COL_INT              ; 000 white
+        db      COL_YELLOW + COL_INT             ; 001 yellow (R,G on)
+        db      COL_MAGENTA + COL_INT            ; 010 magenta (R,B)
+        db      COL_RED + COL_INT                ; 011 red
+        db      COL_CYAN + COL_INT               ; 100 cyan (G,B)
+        db      COL_GREEN + COL_INT              ; 101 green
+        db      COL_BLUE + COL_INT               ; 110 blue
+        db      COL_BLACK                        ; 111 black
+
+;-----------------------------------------------------------------------------
+; ReadControls - joystick / keys.
+;   joy_state  : current joystick bits (1 = pressed): see JOY_* bit numbers
+;   fire_buttons |= newly pressed fire buttons (edge triggered)
+;   start_keys : bit0 = '1' pressed, bit1 = '2' pressed (latched, the
+;                game clears it once read)
+;-----------------------------------------------------------------------------
+ReadControls:
+        ; keyboard row select lives in port $03 bits 0-3
+        ld      a, JOY_ROW
+        out     (KBD_ROW_SELECT), a
+        in      a, (KBD_ROW_READ)
+        cpl
+        ld      (joy_state), a
+        ld      c, a
+        ; fire sources: joystick fire / SPACE -> auto, A/S/D -> L/C/R
+        ld      b, 0
+        bit     JOY_FIRE, c
+        jr      z, .nf
+        ld      b, FIRE_AUTO
+.nf:    ld      a, 7
+        out     (KBD_ROW_SELECT), a
+        in      a, (KBD_ROW_READ)
+        bit     5, a                             ; SPACE (0 = pressed)
+        jr      nz, .nsp
+        set     3, b
+.nsp:   ld      a, 4
+        out     (KBD_ROW_SELECT), a
+        in      a, (KBD_ROW_READ)
+        cpl
+        ld      c, a
+        bit     6, c                             ; A -> left silo
+        jr      z, .na
+        set     2, b
+.na:    bit     2, c                             ; S -> centre silo
+        jr      z, .ns
+        set     1, b
+.ns:    bit     1, c                             ; D -> right silo
+        jr      z, .nd
+        set     0, b
+.nd:    call    MouseControls
+        ld      a, (fire_prev)
+        cpl
+        and     b                                ; newly pressed
+        ld      c, a
+        ld      a, b
+        ld      (fire_prev), a
+        ld      a, (fire_buttons)
+        or      c
+        ld      (fire_buttons), a
+        ; start keys
+        xor     a
+        out     (KBD_ROW_SELECT), a
+        in      a, (KBD_ROW_READ)
+        cpl
+        ld      c, a
+        xor     a
+        bit     6, c                             ; '1'
+        jr      z, .n1
+        or      1
+.n1:    bit     2, c                             ; '2'
+        jr      z, .n2
+        or      2
+.n2:    ld      hl, start_keys          ; latched until the game reads it
+        or      (hl)
+        ld      (hl), a
+        ret
+
+irq_ev_row:     db 0                             ; next palette row
+noise_k:        db 0                             ; rows per noise sample, 0 = off
+nz_next:        db 0                             ; row of the next sample
+nz_on:          db 0                             ; port $06: volume
+nz_off:         db 0                             ; port $06: silent
+gap_left:       db 0                             ; timer samples still due
+gap_next:       dw 0                             ; handler after the blank
+nz_gapJ:        db 0                             ; timer samples per blank
+nz_first:       db 0                             ; first noise row of a frame
+nz_p04:         db 0                             ; timer period (k rows)
+nz_p05:         db 0
+irq_counter:    db 0
+exec_flag:      db 0
+indic_phase_counter: db 0
+color_cyc_mask: db 0
+color_palette:  db $0e,$0e,$0e,$0e,$0e,$0e,$0e,$0e
+ground_flash:   db 0
+spal:           db 0,0,0,0
+gpal:           db 0,0,0,0
+joy_state:      db 0
+fire_prev:      db 0
+fire_buttons:   db 0
+start_keys:     db 0
