@@ -6,6 +6,10 @@ translation of the arcade's 6502 code to Z80, with the same tables and the
 same arcade coordinates, so waves, scoring and attack patterns play as on the
 arcade machine.
 
+![Gameplay: incoming missiles, anti-ballistic missiles and an explosion over the cities](docs/images/gameplay.png)
+
+![Title screen](docs/images/title.png)
+
 ## Features
 - The arcade's game logic: waves, MIRVs, smart bombs, fliers, bonus cities,
   1 or 2 players, high-score table with initials, attract mode.
