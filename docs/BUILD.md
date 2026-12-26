@@ -23,9 +23,11 @@ python tools/mkcas.py build/main.bin build/missile.cas              # wrap into 
 `[128B UPM header][16B program header][raw data]`
 - UPM: +0=`0x11` unbuffered, +1=copyprotect `0x00`, +2 u16 blockcount=`(len+144)/128`,
   +4=`(len+144)%128`, +5..=0.
-- Program: +0=`0x00`, +1=filetype (`0x00` binary / `0x01` ASCII), +2 u16 datalen,
+- Program: +0=`0x00`, +1=filetype `0x01` (a program: what BASIC `SAVE`, TVCStudio
+  and other loaders write; the TVC256k++ card's loader says "Bad file" for `0x00`),
+  +2 u16 datalen,
   +4=autorun (`0xff`/`0x00`), +5..14=0, +15=version 0.
-- **No load address in the format**: a type-0 (PRG) file loads to the BASIC program
+- **No load address in the format**: a program file loads to the BASIC program
   area `$19EF` and is treated as a BASIC program.
 
 ## Autostart machine code (BASIC stub) — RESOLVED (from hightower70/MegaCartMenu)
